@@ -4,6 +4,7 @@ import org.junit.jupiter.api.*;
 import org.junit.jupiter.api.io.TempDir;
 import java.io.IOException;
 import java.nio.file.*;
+import java.util.Locale;
 import java.util.concurrent.*;
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -91,6 +92,14 @@ class SaveGuardTest {
         Files.writeString(markers, "not a directory");
         guard.record(saves.resolve("A/level.dat"));
         assertTrue(guard.guarded("A"));
+        assertFalse(guard.finish("A", true));
+    }
+
+    @Test void markerDeleteUnderAFileKeepsGuardOnPosix() throws IOException {
+        Assumptions.assumeFalse(System.getProperty("os.name").toLowerCase(Locale.ROOT).contains("win"));
+        Files.createDirectories(markers.getParent());
+        Files.writeString(markers, "not a directory");
+        guard.record(saves.resolve("A/level.dat"));
         assertFalse(guard.finish("A", true));
         guard.begin("A");
         assertFalse(guard.finish("A", true));
