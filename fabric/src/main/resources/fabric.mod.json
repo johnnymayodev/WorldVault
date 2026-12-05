@@ -5,6 +5,7 @@
   "name": "WorldVault",
   "description": "Back up selected local single-player worlds to an SMB share after Save & Quit.",
   "license": "Apache-2.0",
+  "icon": "assets/worldvault/icon.png",
   "environment": "client",
   "entrypoints": {
     "client": [
