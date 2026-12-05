@@ -1,0 +1,10 @@
+{
+  "schemaVersion": 1,
+  "id": "worldvault_smoke",
+  "version": "1.0.0",
+  "name": "WorldVault lifecycle smoke",
+  "environment": "client",
+  "entrypoints": {"client": ["dev.worldvault.smoke.LifecycleSmoke"]},
+  "mixins": ["worldvault-smoke.mixins.json"],
+  "depends": {"worldvault": "*", "fabric-api": "*"}
+}

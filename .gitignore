@@ -1,0 +1,9 @@
+.agents/plans/
+.gradle/
+.tools/
+**/build/
+**/run/
+**/run-smoke/
+*.log
+.idea/
+.DS_Store

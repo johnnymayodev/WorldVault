@@ -1,0 +1,93 @@
+plugins { id 'fabric-loom' version '1.7.4' }
+base { archivesName = 'worldvault-fabric-1.20.1' }
+java {
+    toolchain { languageVersion = JavaLanguageVersion.of(17) }
+    withSourcesJar()
+}
+configurations { embedded }
+dependencies {
+    minecraft 'com.mojang:minecraft:1.20.1'
+    mappings 'net.fabricmc:yarn:1.20.1+build.10:v2'
+    modImplementation 'net.fabricmc:fabric-loader:0.16.10'
+    modImplementation 'net.fabricmc.fabric-api:fabric-api:0.92.3+1.20.1'
+    implementation project(':core')
+    implementation project(':smb')
+    include project(':core')
+    include project(':smb')
+    embedded 'com.hierynomus:smbj:0.15.0'
+}
+configurations.embedded.resolvedConfiguration.resolvedArtifacts.each { artifact ->
+    if (artifact.moduleVersion.id.group != 'org.slf4j') {
+        dependencies.add('include', artifact.moduleVersion.id.toString())
+    }
+}
+processResources {
+    inputs.property 'version', project.version
+    filesMatching('fabric.mod.json') { expand version: project.version }
+}
+tasks.withType(JavaCompile).configureEach { options.release = 17 }
+
+sourceSets {
+    smoke {
+        compileClasspath += sourceSets.main.output + sourceSets.main.compileClasspath
+        runtimeClasspath += sourceSets.main.runtimeClasspath
+    }
+}
+loom {
+    mods {
+        worldvault { sourceSet sourceSets.main }
+        worldvault_smoke { sourceSet sourceSets.smoke }
+    }
+    runs {
+        smokeClient {
+            client()
+            source sourceSets.smoke
+            runDir 'run-smoke'
+            vmArg '-Dworldvault.smoke=true'
+        }
+    }
+}
+tasks.named('runSmokeClient') {
+    doFirst { delete file('run-smoke/smoke-result.txt') }
+    doLast {
+        def result = file('run-smoke/smoke-result.txt')
+        def log = file('run-smoke/logs/latest.log')
+        if (log.exists() && log.text.contains('Error executing task on Client')) {
+            throw new GradleException('Lifecycle smoke logged a client task error')
+        }
+        if (!result.exists() || result.text.trim() != 'PASS') {
+            throw new GradleException(result.exists() ? result.text : 'Lifecycle smoke did not complete')
+        }
+    }
+}
+
+tasks.register('verifyReleaseJar') {
+    dependsOn tasks.named('remapJar')
+    inputs.file(tasks.named('remapJar').flatMap { it.archiveFile })
+    doLast {
+        def artifact = tasks.named('remapJar').get().archiveFile.get().asFile
+        new java.util.zip.ZipFile(artifact).withCloseable { jar ->
+            def metadata = new groovy.json.JsonSlurper().parse(jar.getInputStream(jar.getEntry('fabric.mod.json')))
+            if (metadata.id != 'worldvault' || metadata.depends.minecraft != '1.20.1') {
+                throw new GradleException('Release metadata targets the wrong mod or game version')
+            }
+            if (jar.entries().any { it.name.startsWith('dev/worldvault/smoke/') }) {
+                throw new GradleException('Smoke test classes must not ship')
+            }
+            ['dev/worldvault/fabric/WorldsScreen.class', 'dev/worldvault/fabric/mixin/SelectWorldScreenMixin.class',
+             'dev/worldvault/fabric/mixin/CreateWorldScreenMixin.class'].each { removed ->
+                if (jar.getEntry(removed)) throw new GradleException('Removed NAS navigation is still packaged: ' + removed)
+            }
+            def mixins = new groovy.json.JsonSlurper().parse(jar.getInputStream(jar.getEntry('worldvault.mixins.json')))
+            if (!jar.getEntry(mixins.refmap)) throw new GradleException('Mixin refmap is missing')
+            def bundled = metadata.jars.collect { it.file }
+            ['core-0.1.0.jar', 'smb-0.1.0.jar', 'smbj-0.15.0.jar', 'asn-one-0.6.0.jar',
+             'bcprov-jdk18on-1.85.2.jar', 'mbassador-1.3.2.jar'].each { name ->
+                if (!bundled.contains('META-INF/jars/' + name) || !jar.getEntry('META-INF/jars/' + name)) {
+                    throw new GradleException('Missing packaged runtime dependency: ' + name)
+                }
+            }
+        }
+    }
+}
+tasks.named('check') { dependsOn tasks.named('verifyReleaseJar') }

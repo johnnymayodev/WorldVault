@@ -1,0 +1,23 @@
+{
+  "required": true,
+  "package": "dev.worldvault.fabric.mixin",
+  "compatibilityLevel": "JAVA_17",
+  "client": [
+    "OptionsScreenMixin",
+    "CloudSaveCreationMixin",
+    "CloudSaveGameTabMixin",
+    "CloudSaveDirectoryMixin",
+    "MinecraftClientMixin",
+    "MinecraftServerMixin",
+    "IntegratedServerMixin",
+    "LevelSessionMixin",
+    "StorageIoWorkerMixin",
+    "ThreadedAnvilChunkStorageMixin",
+    "WorldSaveHandlerMixin",
+    "PersistentStateMixin",
+    "IntegratedServerLoaderMixin"
+  ],
+  "injectors": {
+    "defaultRequire": 1
+  }
+}

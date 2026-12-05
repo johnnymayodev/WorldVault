@@ -1,0 +1,23 @@
+{
+  "schemaVersion": 1,
+  "id": "worldvault",
+  "version": "${version}",
+  "name": "WorldVault",
+  "description": "Back up selected local single-player worlds to an SMB share after Save & Quit.",
+  "license": "Apache-2.0",
+  "environment": "client",
+  "entrypoints": {
+    "client": [
+      "dev.worldvault.fabric.WorldVaultClient"
+    ]
+  },
+  "mixins": [
+    "worldvault.mixins.json"
+  ],
+  "depends": {
+    "fabricloader": ">=0.16.10",
+    "fabric-api": "*",
+    "minecraft": "1.20.1",
+    "java": ">=17"
+  }
+}

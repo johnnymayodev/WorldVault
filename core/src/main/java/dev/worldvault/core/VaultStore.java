@@ -1,0 +1,43 @@
+package dev.worldvault.core;
+
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.util.List;
+
+public interface VaultStore extends AutoCloseable {
+    List<String> list(String directory) throws IOException;
+    void mkdirs(String directory) throws IOException;
+    InputStream read(String path) throws IOException;
+    Upload upload(String path) throws IOException;
+    void rename(String source, String target) throws IOException;
+    void delete(String path) throws IOException;
+    void deleteDirectory(String directory) throws IOException;
+    Lease acquire(String path) throws IOException;
+    @Override void close() throws IOException;
+
+    interface Upload extends AutoCloseable {
+        OutputStream stream();
+        void flush() throws IOException;
+        long size() throws IOException;
+        @Override void close() throws IOException;
+    }
+
+    interface Lease extends AutoCloseable {
+        void check() throws IOException;
+        @Override void close() throws IOException;
+    }
+
+    static String path(String path) {
+        if (path == null || path.isBlank() || path.startsWith("/") || path.contains("\\")
+                || path.contains(":") || path.indexOf('\0') >= 0) {
+            throw new IllegalArgumentException("Invalid vault path");
+        }
+        for (String part : path.split("/", -1)) {
+            if (part.isEmpty() || part.equals(".") || part.equals("..")) {
+                throw new IllegalArgumentException("Invalid vault path");
+            }
+        }
+        return path;
+    }
+}

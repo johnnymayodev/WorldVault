@@ -1,0 +1,40 @@
+name: Build and core tests
+on: [push, pull_request]
+jobs:
+  core:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        java: ['17', '21', '25']
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        id: test-jdk
+        with:
+          distribution: temurin
+          java-version: ${{ matrix.java }}
+      - uses: actions/setup-java@v4
+        id: build-jdk
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+      - shell: bash
+        run: |
+          echo 'org.gradle.java.installations.paths=${{ steps.test-jdk.outputs.path }},${{ steps.build-jdk.outputs.path }}' >> gradle.properties
+          ./gradlew :core:test :smb:test -PcoreOnly -PtestJava=${{ matrix.java }}
+  fabric:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+      - run: ./gradlew build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: worldvault-fabric-1.20.1
+          path: fabric/build/libs/*.jar

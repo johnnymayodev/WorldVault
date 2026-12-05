@@ -1,0 +1,14 @@
+plugins { id 'java-library' }
+java {
+    toolchain { languageVersion = JavaLanguageVersion.of(17) }
+    withSourcesJar()
+}
+tasks.withType(JavaCompile).configureEach { options.release = 17 }
+dependencies { testImplementation 'org.junit.jupiter:junit-jupiter:5.11.4' }
+dependencies { testRuntimeOnly 'org.junit.platform:junit-platform-launcher:1.11.4' }
+test {
+    useJUnitPlatform()
+    javaLauncher = javaToolchains.launcherFor {
+        languageVersion = JavaLanguageVersion.of(providers.gradleProperty('testJava').getOrElse('17'))
+    }
+}

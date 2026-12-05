@@ -1,0 +1,10 @@
+pluginManagement {
+    repositories {
+        maven { url = 'https://maven.fabricmc.net/' }
+        gradlePluginPortal()
+        mavenCentral()
+    }
+}
+rootProject.name = 'WorldVault'
+include 'core', 'smb'
+if (!startParameter.projectProperties.containsKey('coreOnly')) include 'fabric'
