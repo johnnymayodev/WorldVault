@@ -33,7 +33,7 @@ Syncing and recovery details are in [docs/architecture.md](docs/architecture.md)
 
 ## Getting started
 
-1. Open **Options → WorldVault → SMB Connection** and enter your share details. Test Connection & Connect checks that the share allows read, write, flush, rename, and delete.
+1. Open **Options → Cloud Saves → SMB Connection** and enter your share details. Test Connection & Connect checks that the share allows read, write, flush, rename, and delete.
 2. Open **Manage Worlds** and set **Backup: ON/OFF** for each world. New worlds are off by default.
 3. To start a new world with backups on, enable **Cloud Save** on the Create New World screen.
 

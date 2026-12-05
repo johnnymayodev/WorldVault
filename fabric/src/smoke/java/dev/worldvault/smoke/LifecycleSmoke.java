@@ -14,6 +14,8 @@ import net.minecraft.client.gui.screen.world.*;
 import net.minecraft.client.gui.widget.ButtonWidget;
 import net.minecraft.client.gui.widget.CyclingButtonWidget;
 import net.minecraft.item.*;
+import net.minecraft.nbt.NbtCompound;
+import net.minecraft.nbt.NbtIo;
 import net.minecraft.text.Text;
 import net.minecraft.util.math.BlockPos;
 import java.lang.reflect.Field;
@@ -55,9 +57,21 @@ public final class LifecycleSmoke implements ClientModInitializer {
     private String playerId;
     private WorldVaultClient.WorldSetting scenarioWorld;
     private Path playerDataTrap;
+    private net.minecraft.client.gui.screen.world.SelectWorldScreen selectScreen;
+    private Path replacedDirectory;
+    private Path replacedAside;
+    private boolean replacedSentinel;
+    private boolean replacedBackupMoved;
 
     @Override public void onInitializeClient() {
         if (!Boolean.getBoolean("worldvault.smoke")) return;
+        try {
+            verifyReplacedRecovery();
+            Path vault = FabricLoader.getInstance().getGameDir().resolve("worldvault");
+            recoverReplaced(vault.resolve("replaced"), vault.resolve("replaced-smoke-backup"));
+        } catch (Exception error) {
+            throw new IllegalStateException("Could not recover the replaced-world smoke fixture", error);
+        }
         deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(300);
         net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents.SERVER_STARTED.register(server -> {
             if (earlyTrap != null) {
@@ -237,19 +251,19 @@ public final class LifecycleSmoke implements ClientModInitializer {
             } else if (phase == 6 && client.currentScreen instanceof OptionsScreen screen) {
                 if (++ticks < 5) return;
                 screenshot(client, "worldvault-options.png");
-                var entry = findButton(screen, "worldvault.title");
-                require(entry != null, "WorldVault entry is missing from Options");
-                assertDoneUnchanged(screen);
+                var entry = findButton(screen, "worldvault.cloud_saves_button");
+                require(entry != null, "Cloud Saves entry is missing from Options");
+                assertDonePosition(screen);
                 int width = screen.width;
                 int height = screen.height;
                 screen.resize(client, 320, 240);
-                assertDoneUnchanged(screen);
-                var worldvault = findButton(screen, "worldvault.title");
-                require(worldvault.getX() >= 0 && worldvault.getX() + worldvault.getWidth() <= 320, "WorldVault must fit minimum GUI width");
+                assertDonePosition(screen);
+                var worldvault = findButton(screen, "worldvault.cloud_saves_button");
+                require(worldvault.getX() >= 0 && worldvault.getX() + worldvault.getWidth() <= 320, "Cloud Saves must fit minimum GUI width");
                 screen.resize(client, width, height);
                 phase = 7;
                 ticks = 0;
-                findButton(screen, "worldvault.title").onPress();
+                findButton(screen, "worldvault.cloud_saves_button").onPress();
             } else if (phase == 7 && client.currentScreen instanceof WorldVaultSettingsScreen screen) {
                 if (++ticks < 5) return;
                 require(screen.children().stream().filter(ButtonWidget.class::isInstance).count() == 3, "Settings must have only SMB, worlds, and Done buttons");
@@ -354,36 +368,62 @@ public final class LifecycleSmoke implements ClientModInitializer {
                 finalRevision = 6;
                 require(preference().revision() == finalRevision, "Keep both world did not upload after play");
                 cloudWorldId = preference().worldId();
-                phase = 40;
+                phase = 400;
                 mod.task(settings, "worldvault.listing", () -> {
                     WorldArchive.deleteTree(localWorld);
                     var management = mod.management();
                     require(management.local().stream().noneMatch(w -> w.directory().equals(localWorld.getFileName().toString())), "Deleted local world must not stay in Local Worlds");
                     require(management.cloud().stream().anyMatch(w -> w.entry().worldId().equals(cloudWorldId) && w.backup() != null), "Deleted mapped world must appear in Cloud Worlds");
                     return true;
-                }, ok -> client.setScreen(new WorldBackupScreen(settings)));
-            } else if (phase == 40 && client.currentScreen instanceof WorldBackupScreen screen) {
-                phase = 41;
+                }, ok -> {
+                    selectScreen = new net.minecraft.client.gui.screen.world.SelectWorldScreen(new TitleScreen());
+                    settings = new WorldVaultSettingsScreen(selectScreen);
+                    client.setScreen(selectScreen);
+                });
+            } else if (phase == 400 && client.currentScreen == selectScreen) {
+                if (++ticks < 10) return;
+                var search = (net.minecraft.client.gui.widget.TextFieldWidget) get(selectScreen, "searchBox");
+                search.setText("A Backup");
+                findButton(selectScreen, "worldvault.title").onPress();
+                phase = 401;
+                ticks = 0;
+            } else if (phase == 401 && client.currentScreen instanceof WorldVaultSettingsScreen screen) {
+                phase = 402;
+                findButton(screen, "worldvault.manage_worlds").onPress();
+            } else if (phase == 402 && client.currentScreen instanceof WorldBackupScreen screen) {
+                phase = 403;
                 findButton(screen, "worldvault.cloud_worlds").onPress();
-            } else if (phase == 41 && client.currentScreen instanceof WorldBackupScreen screen) {
+            } else if (phase == 403 && client.currentScreen instanceof WorldBackupScreen screen) {
                 require(findButton(screen, "worldvault.delete_backup") != null, "Mapped cloud-only world must offer Delete from NAS");
                 screenshot(client, "worldvault-cloud-worlds.png");
-                phase = 42;
+                phase = 404;
                 findButton(screen, "worldvault.download").onPress();
-            } else if (phase == 42 && client.currentScreen instanceof WorldBackupScreen screen) {
+            } else if (phase == 404 && client.currentScreen instanceof WorldBackupScreen screen) {
                 var linked = preferences.list(endpoint, WorldVaultClient.owner()).stream().filter(s -> s.worldId().equals(cloudWorldId)).findFirst().orElseThrow();
                 require(linked.enabled(), "Cloud download must enable the existing mapping");
                 require(linked.directory().equals(localWorld.getFileName().toString()), "Restore must reuse the original directory");
                 require(preferences.list(endpoint, WorldVaultClient.owner()).stream().filter(s -> s.worldId().equals(cloudWorldId)).count() == 1, "Restore must retain a single mapping");
                 localWorld = client.getLevelStorage().getSavesDirectory().resolve(linked.directory()).toAbsolutePath().normalize();
+                Path expected = fixture.resolve("cloud-download-expected");
+                try (var lease = repository.lock(cloudWorldId)) { repository.download(cloudWorldId, finalRevision, expected, lease); }
+                require(new WorldArchive().fingerprint(localWorld).equals(new WorldArchive().fingerprint(expected)), "Cloud download changed world files");
+                require(new WorldArchive().fingerprint(localWorld).equals(linked.fingerprint()), "Cloud fingerprint was not saved");
+                findButton(screen, "gui.done").onPress();
+                phase = 405;
+                ticks = 0;
+            } else if (phase == 405 && client.currentScreen instanceof WorldVaultSettingsScreen screen) {
+                findButton(screen, "gui.done").onPress();
+                phase = 406;
+                ticks = 0;
+            } else if (phase == 406 && client.currentScreen == selectScreen) {
+                if (++ticks > 200) throw new IllegalStateException("Timed out waiting for the downloaded world in Select World");
+                var search = (net.minecraft.client.gui.widget.TextFieldWidget) get(selectScreen, "searchBox");
+                require(search.getText().equals("A Backup"), "Select World search text was not preserved");
+                if (!worldListContains(selectScreen, localWorld.getFileName().toString())) return;
+                System.out.println("WorldVault smoke: Select World shortcut refreshed the downloaded world");
+                client.setScreen(new WorldBackupScreen(settings));
                 phase = 43;
-                mod.task(settings, "worldvault.syncing", () -> {
-                    Path expected = fixture.resolve("cloud-download-expected");
-                    try (var lease = repository.lock(cloudWorldId)) { repository.download(cloudWorldId, finalRevision, expected, lease); }
-                    require(new WorldArchive().fingerprint(localWorld).equals(new WorldArchive().fingerprint(expected)), "Cloud download changed world files");
-                    require(new WorldArchive().fingerprint(localWorld).equals(linked.fingerprint()), "Cloud fingerprint was not saved");
-                    return true;
-                }, ok -> client.setScreen(new WorldBackupScreen(settings)));
+                ticks = 0;
             } else if (phase == 43 && client.currentScreen instanceof WorldBackupScreen screen) {
                 manualWorld = new WorldVaultClient.WorldSetting(preference().directory(), "Closed manual fixture", preference());
                 var copied = preferences.list(endpoint, WorldVaultClient.owner()).stream().filter(setting -> !setting.enabled()
@@ -782,9 +822,171 @@ public final class LifecycleSmoke implements ClientModInitializer {
                     require(repository.readCheckout(preference().worldId(), lease) == null, "Clean quit must clear the checkout");
                 }
                 System.out.println("WorldVault smoke: guarded open skipped pending snapshot; clean quit published it");
+                Files.writeString(localWorld.resolve("offline-progress.txt"), "keep both via shortcut");
+                publishCloud(8, "keep both via shortcut");
+                @SuppressWarnings("unchecked")
+                java.util.Map<java.util.UUID, BackupStatus.Result> statuses = (java.util.Map<java.util.UUID, BackupStatus.Result>) get(mod, "checkedStatuses");
+                statuses.clear();
+                statuses.put(preference().worldId(), new BackupStatus.Result(BackupStatus.Kind.BOTH_CHANGED));
+                selectScreen = new net.minecraft.client.gui.screen.world.SelectWorldScreen(new TitleScreen());
+                settings = new WorldVaultSettingsScreen(selectScreen);
+                client.setScreen(selectScreen);
+                phase = 992;
+                ticks = 0;
+            } else if (phase == 992 && client.currentScreen == selectScreen) {
+                if (++ticks < 10) return;
+                ((net.minecraft.client.gui.widget.TextFieldWidget) get(selectScreen, "searchBox")).setText("A Backup");
+                findButton(selectScreen, "worldvault.title").onPress();
+                phase = 993;
+                ticks = 0;
+            } else if (phase == 993 && client.currentScreen instanceof WorldVaultSettingsScreen screen) {
+                findButton(screen, "worldvault.manage_worlds").onPress();
+                phase = 994;
+                ticks = 0;
+            } else if (phase == 994 && client.currentScreen instanceof WorldBackupScreen screen) {
+                scenarioWorld = new WorldVaultClient.WorldSetting(preference().directory(), "Keep both shortcut", preference());
+                require(mod.canSync(scenarioWorld), "Cloud shortcut Keep both must be available");
+                mod.syncWorld(screen, scenarioWorld);
+                phase = 995;
+                ticks = 0;
+            } else if (phase == 995 && client.currentScreen instanceof CloudConflictScreen screen) {
+                findButton(screen, "worldvault.keep_both").onPress();
+                phase = 996;
+                ticks = 0;
+            } else if (phase == 996 && client.currentScreen instanceof WorldBackupScreen screen) {
+                if (mod.manualStatus(scenarioWorld) != null) return;
+                var copy = preferences.list(endpoint, WorldVaultClient.owner()).stream()
+                        .filter(s -> !s.directory().equals(preference().directory())
+                                && Files.isRegularFile(localWorld.getParent().resolve(s.directory()).resolve("offline-progress.txt"))
+                                && read(localWorld.getParent().resolve(s.directory()).resolve("offline-progress.txt")).equals("keep both via shortcut"))
+                        .findFirst().orElseThrow(() -> new IllegalStateException("Keep both copy is missing"));
+                require(!copy.enabled(), "Keep both copy must be disabled");
+                findButton(screen, "gui.done").onPress();
+                phase = 997;
+                ticks = 0;
+            } else if (phase == 997 && client.currentScreen instanceof WorldVaultSettingsScreen screen) {
+                findButton(screen, "gui.done").onPress();
+                phase = 998;
+                ticks = 0;
+            } else if (phase == 998 && client.currentScreen == selectScreen) {
+                if (++ticks > 600) throw new IllegalStateException("Timed out waiting for both worlds in Select World; local=" + preference().directory());
+                if (!worldListContains(selectScreen, preference().directory())) return;
+                var copy = preferences.list(endpoint, WorldVaultClient.owner()).stream()
+                        .filter(s -> !s.directory().equals(preference().directory())
+                                && Files.isRegularFile(localWorld.getParent().resolve(s.directory()).resolve("offline-progress.txt"))
+                                && read(localWorld.getParent().resolve(s.directory()).resolve("offline-progress.txt")).equals("keep both via shortcut"))
+                        .findFirst().orElseThrow();
+                if (!worldListContains(selectScreen, copy.directory())) return;
+                System.out.println("WorldVault smoke: Select World shortcut refreshed the Keep both copy");
+                publishCloudNamed(9, "renamed cloud", "Renamed World");
+                @SuppressWarnings("unchecked")
+                java.util.Map<java.util.UUID, BackupStatus.Result> statuses = (java.util.Map<java.util.UUID, BackupStatus.Result>) get(mod, "checkedStatuses");
+                statuses.clear();
+                statuses.put(preference().worldId(), new BackupStatus.Result(BackupStatus.Kind.CLOUD_NEWER));
+                selectScreen = new net.minecraft.client.gui.screen.world.SelectWorldScreen(new TitleScreen());
+                settings = new WorldVaultSettingsScreen(selectScreen);
+                client.setScreen(selectScreen);
+                phase = 999;
+                ticks = 0;
+            } else if (phase == 999 && client.currentScreen == selectScreen) {
+                if (++ticks < 10) return;
+                ((net.minecraft.client.gui.widget.TextFieldWidget) get(selectScreen, "searchBox")).setText("A Backup");
+                findButton(selectScreen, "worldvault.title").onPress();
+                phase = 1000;
+                ticks = 0;
+            } else if (phase == 1000 && client.currentScreen instanceof WorldVaultSettingsScreen screen) {
+                findButton(screen, "worldvault.manage_worlds").onPress();
+                phase = 1001;
+                ticks = 0;
+            } else if (phase == 1001 && client.currentScreen instanceof WorldBackupScreen screen) {
+                scenarioWorld = new WorldVaultClient.WorldSetting(preference().directory(), "Renamed sync", preference());
+                require(mod.canSync(scenarioWorld), "Renamed cloud revision must be syncable");
+                mod.syncWorld(screen, scenarioWorld);
+                phase = 1002;
+                ticks = 0;
+            } else if (phase == 1002 && client.currentScreen instanceof WorldBackupScreen screen) {
+                if (mod.manualStatus(scenarioWorld) != null) return;
+                findButton(screen, "gui.done").onPress();
+                phase = 1003;
+                ticks = 0;
+            } else if (phase == 1003 && client.currentScreen instanceof WorldVaultSettingsScreen screen) {
+                findButton(screen, "gui.done").onPress();
+                phase = 1004;
+                ticks = 0;
+            } else if (phase == 1004 && client.currentScreen == selectScreen) {
+                if (++ticks > 200) throw new IllegalStateException("Timed out waiting for the renamed world");
+                String name = worldListName(selectScreen, preference().directory());
+                if (!"Renamed World".equals(name)) return;
+                System.out.println("WorldVault smoke: Cloud Saves sync refreshed the renamed world");
+                Files.writeString(client.getLevelStorage().getSavesDirectory().resolve(preference().directory()).resolve("offline-progress.txt"), "keep both failure");
+                publishCloud(10, "keep both failure");
+                @SuppressWarnings("unchecked")
+                java.util.Map<java.util.UUID, BackupStatus.Result> statuses = (java.util.Map<java.util.UUID, BackupStatus.Result>) get(mod, "checkedStatuses");
+                statuses.clear();
+                statuses.put(preference().worldId(), new BackupStatus.Result(BackupStatus.Kind.BOTH_CHANGED));
+                replacedDirectory = FabricLoader.getInstance().getGameDir().resolve("worldvault/replaced");
+                replacedAside = FabricLoader.getInstance().getGameDir().resolve("worldvault/replaced-smoke-backup");
+                if (Files.exists(replacedAside)) throw new IllegalStateException("Stale replaced smoke backup was not recovered");
+                if (Files.exists(replacedDirectory)) {
+                    Files.move(replacedDirectory, replacedAside);
+                    replacedBackupMoved = true;
+                }
+                Files.writeString(replacedDirectory, "keep-both swap fault");
+                replacedSentinel = true;
+                selectScreen = new net.minecraft.client.gui.screen.world.SelectWorldScreen(new TitleScreen());
+                settings = new WorldVaultSettingsScreen(selectScreen);
+                client.setScreen(selectScreen);
+                phase = 1005;
+                ticks = 0;
+            } else if (phase == 1005 && client.currentScreen == selectScreen) {
+                if (++ticks < 10) return;
+                findButton(selectScreen, "worldvault.title").onPress();
+                phase = 1006;
+                ticks = 0;
+            } else if (phase == 1006 && client.currentScreen instanceof WorldVaultSettingsScreen screen) {
+                findButton(screen, "worldvault.manage_worlds").onPress();
+                phase = 1007;
+                ticks = 0;
+            } else if (phase == 1007 && client.currentScreen instanceof WorldBackupScreen screen) {
+                scenarioWorld = new WorldVaultClient.WorldSetting(preference().directory(), "Keep both failure", preference());
+                require(mod.canSync(scenarioWorld), "Keep both failure fixture must be syncable");
+                mod.syncWorld(screen, scenarioWorld);
+                phase = 1008;
+                ticks = 0;
+            } else if (phase == 1008 && client.currentScreen instanceof CloudConflictScreen screen) {
+                findButton(screen, "worldvault.keep_both").onPress();
+                phase = 1009;
+                ticks = 0;
+            } else if (phase == 1009 && client.currentScreen instanceof dev.worldvault.fabric.MessageScreen screen) {
+                restoreReplacedFixture();
+                findButton(screen, "gui.back").onPress();
+                phase = 1010;
+                ticks = 0;
+            } else if (phase == 1010 && client.currentScreen instanceof WorldBackupScreen screen) {
+                findButton(screen, "gui.done").onPress();
+                phase = 1011;
+                ticks = 0;
+            } else if (phase == 1011 && client.currentScreen instanceof WorldVaultSettingsScreen screen) {
+                findButton(screen, "gui.done").onPress();
+                phase = 1012;
+                ticks = 0;
+            } else if (phase == 1012 && client.currentScreen == selectScreen) {
+                if (++ticks > 200) throw new IllegalStateException("Timed out waiting for the failed Keep both copy");
+                var copy = preferences.list(endpoint, WorldVaultClient.owner()).stream()
+                        .filter(s -> !s.directory().equals(preference().directory())
+                                && Files.isRegularFile(localWorld.getParent().resolve(s.directory()).resolve("offline-progress.txt"))
+                                && read(localWorld.getParent().resolve(s.directory()).resolve("offline-progress.txt")).equals("keep both failure"))
+                        .findFirst().orElse(null);
+                if (copy == null || !worldListContains(selectScreen, copy.directory())) return;
+                System.out.println("WorldVault smoke: failed Keep both swap refreshed the preserved copy");
                 finish(client, "PASS");
             }
         } catch (Throwable error) { error.printStackTrace(); finish(client, "FAIL phase " + phase + ": " + error); }
+    }
+
+    private static String read(Path path) {
+        try { return Files.readString(path); }
+        catch (java.io.IOException e) { return ""; }
     }
 
     private Path marker(String directory) {
@@ -801,6 +1003,28 @@ public final class LifecycleSmoke implements ClientModInitializer {
         }
     }
 
+    private String worldListName(SelectWorldScreen screen, String directory) throws Exception {
+        WorldListWidget list = (WorldListWidget) get(screen, "levelList");
+        for (var entry : list.children()) {
+            if (entry instanceof WorldListWidget.WorldEntry worldEntry) {
+                var level = (net.minecraft.world.level.storage.LevelSummary) get(worldEntry, "level");
+                if (level.getName().equals(directory)) return level.getDisplayName();
+            }
+        }
+        return null;
+    }
+
+    private boolean worldListContains(SelectWorldScreen screen, String directory) throws Exception {
+        WorldListWidget list = (WorldListWidget) get(screen, "levelList");
+        for (var entry : list.children()) {
+            if (entry instanceof WorldListWidget.WorldEntry worldEntry) {
+                var level = (net.minecraft.world.level.storage.LevelSummary) get(worldEntry, "level");
+                if (level.getName().equals(directory)) return true;
+            }
+        }
+        return false;
+    }
+
     private boolean openFromList(SelectWorldScreen screen) throws Exception {
         WorldListWidget list = (WorldListWidget) get(screen, "levelList");
         for (var entry : list.children()) {
@@ -812,9 +1036,26 @@ public final class LifecycleSmoke implements ClientModInitializer {
         return false;
     }
 
+    private void publishCloudNamed(long number, String proof, String displayName) throws Exception {
+        var setting = preference();
+        Path source = fixture.resolve("cloud-source-" + number);
+        WorldArchive.deleteTree(source);
+        try (var lease = repository.lock(setting.worldId())) { repository.download(setting.worldId(), number - 1, source, lease); }
+        NbtCompound root = NbtIo.readCompressed(source.resolve("level.dat").toFile());
+        root.getCompound("Data").putString("LevelName", displayName);
+        NbtIo.writeCompressed(root, source.resolve("level.dat").toFile());
+        Files.writeString(source.resolve("cloud-proof.txt"), proof);
+        Path captured = fixture.resolve("cloud-" + number + ".wva");
+        Revision previous = repository.inspect(setting.worldId(), number - 1);
+        Revision next = new Revision(previous.worldId(), number, displayName, previous.minecraftVersion(), previous.dataVersion(), previous.owner());
+        try (var out = Files.newOutputStream(captured)) { cloudFingerprint = new WorldArchive().capture(source, next, out); }
+        try (var lease = repository.lock(setting.worldId())) { repository.publish(captured, next, number - 1, lease); }
+    }
+
     private void publishCloud(long number, String proof) throws Exception {
         var setting = preference();
         Path source = fixture.resolve("cloud-source-" + number);
+        WorldArchive.deleteTree(source);
         try (var lease = repository.lock(setting.worldId())) { repository.download(setting.worldId(), number - 1, source, lease); }
         Files.writeString(source.resolve("cloud-proof.txt"), proof);
         Path captured = fixture.resolve("cloud-" + number + ".wva");
@@ -824,11 +1065,12 @@ public final class LifecycleSmoke implements ClientModInitializer {
         try (var lease = repository.lock(setting.worldId())) { repository.publish(captured, next, number - 1, lease); }
     }
 
-    private static void assertDoneUnchanged(OptionsScreen screen) {
+    private static void assertDonePosition(OptionsScreen screen) {
         var done = findButton(screen, "gui.done");
-        require(done.getWidth() == 200, "WorldVault must not resize Done");
-        require(done.getX() == screen.width / 2 - 100 && done.getY() == screen.height / 6 + 168,
-                "WorldVault must not move Done");
+        require(done.getWidth() == 200, "Cloud Saves must not resize Done");
+        int offset = screen.height < 264 ? 168 : 192;
+        require(done.getX() == screen.width / 2 - 100 && done.getY() == screen.height / 6 + offset,
+                "Cloud Saves must not move Done horizontally or clip it");
     }
 
     private int focusWorld(WorldBackupScreen screen, WorldVaultClient mod) throws Exception {
@@ -908,9 +1150,62 @@ public final class LifecycleSmoke implements ClientModInitializer {
         field.set(target, value);
     }
     private static void require(boolean value, String message) { if (!value) throw new IllegalStateException(message); }
+    private void restoreReplacedFixture() throws java.io.IOException {
+        if (replacedSentinel) {
+            if (!Files.isRegularFile(replacedDirectory, LinkOption.NOFOLLOW_LINKS)) {
+                throw new java.io.IOException("Refusing to remove a non-file replaced path: " + replacedDirectory);
+            }
+            Files.delete(replacedDirectory);
+            replacedSentinel = false;
+        }
+        if (replacedBackupMoved) {
+            if (!Files.exists(replacedAside, LinkOption.NOFOLLOW_LINKS)) {
+                throw new java.io.IOException("Replaced smoke backup is missing: " + replacedAside);
+            }
+            if (Files.exists(replacedDirectory, LinkOption.NOFOLLOW_LINKS)) {
+                throw new java.io.IOException("Refusing to overwrite an existing replaced path: " + replacedDirectory);
+            }
+            Files.move(replacedAside, replacedDirectory);
+            replacedBackupMoved = false;
+        }
+    }
+
+    private static void recoverReplaced(Path replaced, Path backup) throws java.io.IOException {
+        if (Files.isRegularFile(replaced, LinkOption.NOFOLLOW_LINKS)) Files.delete(replaced);
+        if (Files.exists(backup, LinkOption.NOFOLLOW_LINKS)) Files.move(backup, replaced);
+        if (!Files.exists(replaced, LinkOption.NOFOLLOW_LINKS)) Files.createDirectories(replaced);
+    }
+
+    private static void verifyReplacedRecovery() throws java.io.IOException {
+        Path root = Files.createTempDirectory("worldvault-replaced-recovery");
+        try {
+            Path replaced = root.resolve("replaced");
+            Path backup = root.resolve("replaced-smoke-backup");
+            Files.createDirectories(backup);
+            Files.writeString(backup.resolve("kept.txt"), "kept");
+            Files.writeString(replaced, "sentinel");
+            recoverReplaced(replaced, backup);
+            require(Files.isDirectory(replaced) && Files.isRegularFile(replaced.resolve("kept.txt")), "Recovery did not restore a sentinel+backup fixture");
+            require(!Files.exists(backup), "Recovery left the backup behind with a sentinel");
+
+            Files.move(replaced, backup);
+            recoverReplaced(replaced, backup);
+            require(Files.isDirectory(replaced) && Files.isRegularFile(replaced.resolve("kept.txt")), "Recovery did not restore a backup-only fixture");
+            require(!Files.exists(backup), "Recovery left the backup behind without a sentinel");
+        } finally {
+            WorldArchive.deleteTree(root);
+        }
+    }
+
     private void finish(MinecraftClient client, String result) {
         phase = 99;
-        try { Files.writeString(FabricLoader.getInstance().getGameDir().resolve("smoke-result.txt"), result + "\n"); }
+        String finalResult = result;
+        try {
+            restoreReplacedFixture();
+        } catch (java.io.IOException error) {
+            finalResult = result.startsWith("FAIL") ? result + "; cleanup failed: " + error : "FAIL cleanup: " + error;
+        }
+        try { Files.writeString(FabricLoader.getInstance().getGameDir().resolve("smoke-result.txt"), finalResult + "\n"); }
         catch (java.io.IOException error) { throw new IllegalStateException(error); }
         client.scheduleStop();
     }

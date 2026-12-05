@@ -6,6 +6,8 @@
     "OptionsScreenMixin",
     "CloudSaveCreationMixin",
     "CloudSaveGameTabMixin",
+    "SelectWorldCloudSavesMixin",
+    "WorldListWidgetInvoker",
     "CloudSaveDirectoryMixin",
     "MinecraftClientMixin",
     "MinecraftServerMixin",

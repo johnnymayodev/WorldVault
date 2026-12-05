@@ -12,7 +12,7 @@ WorldVault copies the worlds you choose to an SMB share on your NAS or server, s
 
 ## Setup
 
-1. Open **Options → WorldVault → SMB Connection** and enter the server address, share name, username, and password. Add a subfolder or domain if your setup needs one. Select Test Connection & Connect.
+1. Open **Options → Cloud Saves → SMB Connection** and enter the server address, share name, username, and password. Add a subfolder or domain if your setup needs one. Select Test Connection & Connect.
 2. Open **Manage Worlds** and set **Backup: ON/OFF** for the worlds you want.
 3. To turn backups on while creating a world, enable **Cloud Save** on the Create New World screen.
 

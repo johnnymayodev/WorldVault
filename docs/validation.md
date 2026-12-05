@@ -18,7 +18,7 @@ The native lifecycle smoke test opens real Minecraft with an isolated local fixt
 
 - No NAS Worlds entry in Singleplayer; a default-off Cloud Save toggle below Allow Cheats in world creation, inactive with a setup tooltip when no connection is configured. Layout assertions check vanilla control sizes, horizontal positions, order, and spacing, plus the 210-pixel Cloud Save row directly below Allow Cheats. The column shifts up slightly to fit the extra row (five GUI pixels at the default smoke window size).
 - Cloud Save On creates a fresh enabled preference before play and publishes its first pause snapshot and checkout to the local fixture store. A leftover directory record from another endpoint/account forces a vanilla-style folder suffix and remains unchanged; recorded names are also avoided with the toggle off and no connection. A record added after name selection is skipped by the final pre-session name check.
-- A WorldVault entry in the top-right of Options, with Done retaining its vanilla position and width at normal and minimum GUI sizes.
+- A **Cloud Saves...** grid row in Options after Credits & Attribution and before Done, with Done centered and fully visible at normal and 240-pixel scaled heights; a **Cloud Saves** icon beside the Select World search box that opens the same settings screen.
 - Exactly two WorldVault settings pages, with normal back navigation and SMB test controls.
 - Normal creation and play, default-off backups, and persistent per-world toggles.
 - An enabled pause snapshot published while the world stays open.
@@ -51,7 +51,7 @@ A single Java 17 fingerprint measurement on a closed disposable generated smoke 
 
 Use a new, empty test-only share/subfolder and the packaged JAR.
 
-1. On device A, open **Options → WorldVault → SMB Connection**. Test wrong credentials, an unreachable host, read-only permissions, signing, and optional required encryption on the intended NAS.
+1. On device A, open **Options → Cloud Saves → SMB Connection**. Test wrong credentials, an unreachable host, read-only permissions, signing, and optional required encryption on the intended NAS.
 2. Create a normal local world, change blocks/inventory, and Save & Quit. Verify no NAS backup while its toggle is off. Enable it in Manage Worlds, reopen, change progress, visit another dimension, and Save & Quit. Verify a complete numbered archive in its UUID directory.
 3. On device B with the same account, Minecraft/save-data version, and modpack, connect to the disposable subfolder. Open **Manage Worlds → Cloud Worlds**, download A's world, and verify its files, inventory, dimensions, enabled preference, and shared UUID. Incompatible worlds must not be downloadable; damaged revisions must remain disabled.
 4. Open the world on A, verify its checkout marker and two-minute heartbeat, then open it on B. Cancel the in-use prompt and verify no replacement. Test an explicit take-over; after stopping or disconnecting A, wait ten minutes and verify the stale indication and take-over. Validate actual marker flush/delete/rename semantics on this NAS.

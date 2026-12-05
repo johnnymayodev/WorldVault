@@ -45,6 +45,7 @@ public final class WorldVaultClient implements ClientModInitializer {
     private final Map<UUID, BackupStatus.Result> manualBackups = new ConcurrentHashMap<>();
     private final Map<UUID, Long> backupGenerations = new ConcurrentHashMap<>();
     private final AtomicBoolean pauseSnapshotQueued = new AtomicBoolean();
+    private volatile boolean selectWorldRefresh;
 
     private static final class SaveState {
         final Path world;
@@ -397,11 +398,15 @@ public final class WorldVaultClient implements ClientModInitializer {
                 }
                 return new ManagedSync(result, result.kind() == SyncCoordinator.Kind.PLAY ? worlds() : List.of());
             } catch (Exception e) {
-                MinecraftClient.getInstance().execute(() -> finishManagedSync(world));
+                MinecraftClient.getInstance().execute(() -> {
+                    selectWorldChanged();
+                    finishManagedSync(world);
+                });
                 throw e;
             }
         }, outcome -> {
             MinecraftClient client = MinecraftClient.getInstance();
+            selectWorldChanged();
             if (!matches(world.backup())) { finishManagedSync(world); client.setScreen(returned); return; }
             Runnable cancel = () -> { finishManagedSync(world); client.setScreen(returned); };
             switch (outcome.result().kind()) {
@@ -425,7 +430,18 @@ public final class WorldVaultClient implements ClientModInitializer {
     public void downloadCloud(WorldBackupScreen parent, CloudWorld world) {
         task(parent, "worldvault.downloading", () -> {
             try (VaultStore store = openStore()) { return syncCoordinator(store).download(world.entry().worldId(), MinecraftClient.getInstance().getLevelStorage().getSavesDirectory()); }
-        }, path -> parent.reload());
+        }, path -> {
+            selectWorldChanged();
+            parent.reload();
+        });
+    }
+
+    private void selectWorldChanged() { selectWorldRefresh = true; }
+
+    public boolean consumeSelectWorldRefresh() {
+        boolean refresh = selectWorldRefresh;
+        selectWorldRefresh = false;
+        return refresh;
     }
 
     public void toggleBackup(WorldBackupScreen parent, WorldSetting world) {
@@ -473,7 +489,7 @@ public final class WorldVaultClient implements ClientModInitializer {
 
     private VaultStore openStore() throws Exception {
         Callable<VaultStore> current = opener;
-        if (current == null) throw new IOException("Connect through Options > WorldVault > SMB Connection, then save the world again to retry its backup.");
+        if (current == null) throw new IOException("Connect through Options > Cloud Saves > SMB Connection, then save the world again to retry its backup.");
         return current.call();
     }
 
