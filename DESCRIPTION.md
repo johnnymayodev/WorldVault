@@ -10,15 +10,6 @@ WorldVault copies the worlds you choose to an SMB share on your NAS or server, s
 - Tells you if a world is open on another computer, with Take over / Cancel.
 - New worlds start with backups off.
 
-## Requirements
-
-- Minecraft Java Edition 1.20.1
-- Fabric Loader 0.16.10 or newer
-- Fabric API
-- Java 17 or newer
-- An SMB share on your own NAS or server
-- Singleplayer only. This is a client mod.
-
 ## Setup
 
 1. Open **Options → WorldVault → SMB Connection** and enter the server address, share name, username, and password. Add a subfolder or domain if your setup needs one. Select Test Connection & Connect.
