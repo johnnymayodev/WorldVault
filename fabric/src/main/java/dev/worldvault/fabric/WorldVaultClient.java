@@ -46,6 +46,7 @@ public final class WorldVaultClient implements ClientModInitializer {
     private final Map<UUID, Long> backupGenerations = new ConcurrentHashMap<>();
     private final AtomicBoolean pauseSnapshotQueued = new AtomicBoolean();
     private volatile boolean selectWorldRefresh;
+    private final Set<Path> reportedSessions = ConcurrentHashMap.newKeySet();
 
     private static final class SaveState {
         final Path world;
@@ -300,7 +301,9 @@ public final class WorldVaultClient implements ClientModInitializer {
             try (VaultStore store = openStore()) {
                 WorldArchive archive = new WorldArchive();
                 RevisionRepository repository = new RevisionRepository(store, archive);
-                List<SessionRecord> pending = new SessionManager(cache(), endpoint.identity(), repository, archive).pending();
+                SessionManager sessions = new SessionManager(cache(), endpoint.identity(), repository, archive);
+                List<SessionRecord> pending = sessions.pending();
+                reportUnreadable(sessions.unreadable());
                 for (var world : worlds) {
                     if (!matches(world.backup())) continue;
                     var setting = preferences().find(world.directory(), world.backup().endpoint(), world.backup().owner()).orElseThrow();
@@ -326,6 +329,15 @@ public final class WorldVaultClient implements ClientModInitializer {
                 callback.accept(results);
             });
         });
+    }
+
+    private void reportUnreadable(List<Path> sessions) {
+        MinecraftClient client = MinecraftClient.getInstance();
+        for (Path session : sessions) {
+            if (!reportedSessions.add(session)) continue;
+            client.execute(() -> client.getToastManager().add(SystemToast.create(client, SystemToast.Type.WORLD_BACKUP,
+                    Text.translatable("worldvault.unreadable_session"), Text.translatable("worldvault.unreadable_session_hint", session.getFileName().toString()))));
+        }
     }
 
     public void backupNow(WorldSetting world) {

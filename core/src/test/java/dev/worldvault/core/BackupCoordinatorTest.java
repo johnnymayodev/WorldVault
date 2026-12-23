@@ -216,4 +216,20 @@ class BackupCoordinatorTest {
         backup();
     }
 
+    @Test void unreadableSessionDoesNotBlockOtherBackups() throws Exception {
+        var setting = preferences.toggle("World", "nas", owner, true);
+        Path truncated = Files.createDirectories(root.resolve("cache/" + UUID.randomUUID()));
+        Files.writeString(truncated.resolve("session.properties"), "format=1\n");
+        Path malformed = Files.createDirectories(root.resolve("cache/" + UUID.randomUUID()));
+        Files.writeString(malformed.resolve("session.properties"), "name=\\user\n");
+        var copied = new SessionRecord(UUID.randomUUID(), "nas", new Revision(setting.worldId(), 1, "World", "1.20.1", 3465, owner), 0, SessionRecord.State.READY);
+        Path copy = root.resolve("cache/safety copy");
+        copied.save(copy);
+        backup();
+        assertEquals(1, repository.latest(setting.worldId()));
+        assertTrue(sessions.pending().isEmpty());
+        assertEquals(Set.of(truncated, malformed, copy), Set.copyOf(sessions.unreadable()));
+        assertTrue(Files.exists(truncated.resolve("session.properties")));
+    }
+
 }

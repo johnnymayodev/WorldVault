@@ -5,6 +5,8 @@ import java.nio.file.*;
 import java.util.*;
 
 public final class SessionManager {
+    private static final System.Logger LOGGER = System.getLogger("WorldVault.SessionManager");
+    private static final Set<Path> REPORTED = java.util.concurrent.ConcurrentHashMap.newKeySet();
     private final Path cache;
     private final String endpoint;
     private final RevisionRepository repository;
@@ -18,14 +20,28 @@ public final class SessionManager {
         Files.createDirectories(this.cache);
     }
 
-    public List<SessionRecord> pending() throws IOException {
+    /** Readable records for this endpoint. Unreadable ones are left on disk and listed by {@link #unreadable()}. */
+    public List<SessionRecord> pending() throws IOException { return scan(new ArrayList<>()); }
+
+    public List<Path> unreadable() throws IOException {
+        List<Path> unreadable = new ArrayList<>();
+        scan(unreadable);
+        return List.copyOf(unreadable);
+    }
+
+    private List<SessionRecord> scan(List<Path> unreadable) throws IOException {
         List<SessionRecord> records = new ArrayList<>();
         try (var paths = Files.list(cache)) {
             for (Path directory : paths.filter(Files::isDirectory).toList()) {
                 if (Files.exists(directory.resolve("session.properties"))) {
-                    SessionRecord record = SessionRecord.load(directory);
-                    if (!directory.getFileName().toString().equals(record.id().toString())) throw new IOException("Session ID mismatch");
-                    if (record.endpoint().equals(endpoint)) records.add(record);
+                    try {
+                        SessionRecord record = SessionRecord.load(directory);
+                        if (!directory.getFileName().toString().equals(record.id().toString())) throw new IOException("Session ID mismatch");
+                        if (record.endpoint().equals(endpoint)) records.add(record);
+                    } catch (IOException e) {
+                        unreadable.add(directory);
+                        if (REPORTED.add(directory)) LOGGER.log(System.Logger.Level.WARNING, "WorldVault skipped an unreadable session record in " + directory, e);
+                    }
                 }
             }
         }

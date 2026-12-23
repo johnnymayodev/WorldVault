@@ -47,6 +47,8 @@
   "worldvault.offline": "Cloud save unavailable",
   "worldvault.offline_hint": "The NAS could not be reached. You may be behind another device. Play with this local copy anyway?",
   "worldvault.play_anyway": "Play anyway",
+  "worldvault.unreadable_session": "A saved session can't be read",
+  "worldvault.unreadable_session_hint": "Kept in worldvault/sessions/%s. It needs manual recovery.",
   "worldvault.in_use": "Cloud world in use",
   "worldvault.in_use_hint": "%s checked out this world. Last heartbeat: %s. Taking over may cause conflicting progress.",
   "worldvault.stale_hint": "%s left a stale checkout. Last heartbeat: %s. Take over to continue?",
