@@ -11,6 +11,7 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 @Mixin(MinecraftClient.class)
 public abstract class MinecraftClientMixin {
     @Shadow private IntegratedServer server;
+    @Shadow private void render(boolean tick) { throw new AssertionError(); }
     @Unique private IntegratedServer worldvault$disconnecting;
     @Inject(method = "startIntegratedServer", at = @At("HEAD"))
     private void worldvault$beginSaveSession(String levelName, LevelStorage.Session session,
@@ -24,5 +25,10 @@ public abstract class MinecraftClientMixin {
     private void worldvault$afterDisconnect(CallbackInfo ci) {
         if (WorldVaultClient.instance() != null) WorldVaultClient.instance().afterDisconnect(worldvault$disconnecting);
         worldvault$disconnecting = null;
+    }
+    /** Runs after vanilla's final disconnect, unlike CLIENT_STOPPING, and before the window closes. */
+    @Inject(method = "stop", at = @At(value = "INVOKE", target = "Lnet/minecraft/client/MinecraftClient;close()V"))
+    private void worldvault$finishTransfers(CallbackInfo ci) {
+        if (WorldVaultClient.instance() != null) WorldVaultClient.instance().finishTransfers(() -> render(false));
     }
 }
