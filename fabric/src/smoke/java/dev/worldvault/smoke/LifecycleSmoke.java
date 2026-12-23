@@ -882,6 +882,10 @@ public final class LifecycleSmoke implements ClientModInitializer {
                         .findFirst().orElseThrow();
                 if (!worldListContains(selectScreen, copy.directory())) return;
                 System.out.println("WorldVault smoke: Select World shortcut refreshed the Keep both copy");
+                // A status check from Manage Worlds may still be running; let its callback land before seeding a status.
+                phase = 9980;
+                ((java.util.concurrent.ExecutorService) get(mod, "worker")).execute(() -> client.execute(() -> phase = 9981));
+            } else if (phase == 9981 && client.currentScreen == selectScreen) {
                 publishCloudNamed(9, "renamed cloud", "Renamed World");
                 @SuppressWarnings("unchecked")
                 java.util.Map<java.util.UUID, BackupStatus.Result> statuses = (java.util.Map<java.util.UUID, BackupStatus.Result>) get(mod, "checkedStatuses");
@@ -983,6 +987,7 @@ public final class LifecycleSmoke implements ClientModInitializer {
                         .findFirst().orElse(null);
                 if (copy == null || !worldListContains(selectScreen, copy.directory())) return;
                 System.out.println("WorldVault smoke: failed Keep both swap refreshed the preserved copy");
+                verifyBackgroundLocks(client, preference().directory());
                 phase = 1013;
                 ticks = 0;
                 require(openFromList(selectScreen), "Could not reopen the world for the quit scenario");
@@ -1011,6 +1016,33 @@ public final class LifecycleSmoke implements ClientModInitializer {
                 else if (!path.getFileName().toString().equals("session.lock")) Files.copy(path, destination, StandardCopyOption.REPLACE_EXISTING);
             }
         }
+    }
+
+    /** Background work must neither hide a world from Select World nor lose its own lock to vanilla's check. */
+    private static void verifyBackgroundLocks(MinecraftClient client, String directory) throws Exception {
+        var storage = client.getLevelStorage();
+        try (var held = dev.worldvault.fabric.WorldLocks.open(directory)) {
+            var listed = storage.loadSummaries(storage.getLevelList()).join().stream().filter(s -> s.getName().equals(directory)).findFirst();
+            require(listed.isPresent(), "A background lock hid its world from Select World");
+            require(!listed.get().isLocked(), "A background lock made its world unplayable");
+            try (var second = storage.createSession(directory)) { throw new IllegalStateException("A held world was locked twice"); }
+            catch (java.io.IOException expected) { }
+        }
+        var locking = java.util.concurrent.CompletableFuture.runAsync(() -> {
+            for (int i = 0; i < 300; i++) {
+                try (var held = dev.worldvault.fabric.WorldLocks.open(directory)) { }
+                catch (Exception e) { throw new IllegalStateException("Listing worlds broke a background lock", e); }
+            }
+        });
+        int lists = 0;
+        do {
+            require(storage.loadSummaries(storage.getLevelList()).join().stream().anyMatch(s -> s.getName().equals(directory)),
+                    "A world disappeared while background locks changed");
+            lists++;
+        } while (!locking.isDone());
+        locking.join();
+        try (var free = storage.createSession(directory)) { }
+        System.out.println("WorldVault smoke: listed worlds " + lists + " times during background locking");
     }
 
     private String worldListName(SelectWorldScreen screen, String directory) throws Exception {
