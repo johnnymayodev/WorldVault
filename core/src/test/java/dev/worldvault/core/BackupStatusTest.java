@@ -107,7 +107,12 @@ class BackupStatusTest {
         for (var state : SessionRecord.State.values()) {
             Revision revision = new Revision(setting.worldId(), 1, "World", "1.20.1", 3465, owner);
             var pending = new SessionRecord(UUID.randomUUID(), "endpoint", revision, 0, state);
-            assertEquals(state == SessionRecord.State.READY || state == SessionRecord.State.PUBLISHING ? PENDING_UPLOAD : RECOVERY_NEEDED,
+            var expected = switch (state) {
+                case PREPARING -> NO_BACKUP;
+                case READY, PUBLISHING -> PENDING_UPLOAD;
+                case PLAYING, CONFLICT -> RECOVERY_NEEDED;
+            };
+            assertEquals(expected,
                     BackupStatus.evaluate(setting, List.of(pending), repository, () -> null, false).kind());
             assertEquals(NO_BACKUP, BackupStatus.evaluate(setting, List.of(new SessionRecord(pending.id(), "other", revision, 0, state)), repository, () -> null, false).kind());
             var otherOwner = new Revision(setting.worldId(), 1, "World", "1.20.1", 3465, UUID.randomUUID());

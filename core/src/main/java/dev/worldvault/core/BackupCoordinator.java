@@ -2,7 +2,7 @@ package dev.worldvault.core;
 
 import java.io.IOException;
 import java.nio.file.Path;
-import java.util.UUID;
+import java.util.*;
 
 public final class BackupCoordinator {
     private final BackupPreferences preferences;
@@ -28,9 +28,10 @@ public final class BackupCoordinator {
     public void backup(String directory, Path source, String name, String version, int dataVersion, SessionManager.CaptureConfirmation captured) throws IOException {
         BackupPreferences.Setting setting = preferences.find(directory, endpoint, owner).orElse(null);
         if (setting == null || !setting.enabled()) return;
+        List<SessionRecord> incomplete = new ArrayList<>();
         for (SessionRecord pending : sessions.pending()) {
             if (!pending.revision().worldId().equals(setting.worldId())) continue;
-            if (pending.state() == SessionRecord.State.PREPARING) continue;
+            if (pending.state() == SessionRecord.State.PREPARING) { incomplete.add(pending); continue; }
             if (pending.state() == SessionRecord.State.PUBLISHING && pending.revision().number() <= setting.revision()) {
                 sessions.retire(pending, replaced.resolve("published-" + pending.id()));
                 continue;
@@ -49,6 +50,7 @@ public final class BackupCoordinator {
         try (var backup = sessions.backupWorld(source, target, captured)) {
             backup.publish(() -> preferences.published(current, target.number(), backup.fingerprint()));
         }
+        for (SessionRecord record : incomplete) sessions.retire(record, replaced.resolve("incomplete-" + record.id()));
     }
 
     public void delete(BackupPreferences.Setting setting) throws IOException {

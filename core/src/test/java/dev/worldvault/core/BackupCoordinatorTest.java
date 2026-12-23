@@ -155,15 +155,20 @@ class BackupCoordinatorTest {
         assertEquals(leftover, SessionRecord.load(root.resolve("replaced/published-" + leftover.id())));
     }
 
-    @Test void incompleteCaptureIsPreservedWithoutBlockingTheNextCleanBackup() throws Exception {
+    @Test void interruptedCaptureIsRetiredOnlyAfterTheNextSuccessfulBackup() throws Exception {
         var setting = preferences.toggle("World", "nas", owner, true);
-        Files.delete(world.resolve("level.dat"));
-        assertThrows(IOException.class, this::backup);
-        assertEquals(SessionRecord.State.PREPARING, sessions.pending().get(0).state());
+        var interrupted = new SessionRecord(UUID.randomUUID(), "nas", new Revision(setting.worldId(), 1, "World", "1.20.1", 3465, owner), 0, SessionRecord.State.PREPARING);
+        interrupted.save(sessions.directory(interrupted));
+        Files.writeString(sessions.directory(interrupted).resolve("import.wva"), "partial");
         Files.writeString(world.resolve("level.dat"), "next clean save");
+        store.failUpload = true;
+        assertThrows(IOException.class, this::backup);
+        assertTrue(sessions.pending().contains(interrupted));
+        store.failUpload = false;
         backup();
-        assertEquals(1, repository.latest(setting.worldId()));
-        assertEquals(1, sessions.pending().size());
+        assertEquals(2, repository.latest(setting.worldId()));
+        assertTrue(sessions.pending().isEmpty());
+        assertEquals("partial", Files.readString(root.resolve("replaced/incomplete-" + interrupted.id() + "/import.wva")));
         assertEquals("next clean save", Files.readString(world.resolve("level.dat")));
     }
 
