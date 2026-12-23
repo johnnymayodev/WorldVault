@@ -26,6 +26,7 @@ public final class BackupPreferences {
         if (!Files.exists(file)) return;
         Properties p = new Properties();
         try (InputStream in = Files.newInputStream(file)) { p.load(in); }
+        catch (IllegalArgumentException e) { throw new IOException("Invalid backup preferences", e); }
         if (!Set.of("1", "2").contains(p.getProperty("format", ""))) throw new IOException("Unsupported backup preferences");
         try {
             for (String id : p.getProperty("worlds", "").split(",")) {

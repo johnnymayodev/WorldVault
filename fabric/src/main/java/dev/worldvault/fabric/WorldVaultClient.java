@@ -46,6 +46,8 @@ public final class WorldVaultClient implements ClientModInitializer {
     private final Map<UUID, Long> backupGenerations = new ConcurrentHashMap<>();
     private final AtomicBoolean pauseSnapshotQueued = new AtomicBoolean();
     private volatile boolean selectWorldRefresh;
+    private volatile boolean stopping;
+    private final Set<Path> reportedSessions = ConcurrentHashMap.newKeySet();
 
     private static final class SaveState {
         final Path world;
@@ -92,9 +94,6 @@ public final class WorldVaultClient implements ClientModInitializer {
         }
         try { preferences = new BackupPreferences(FabricLoader.getInstance().getConfigDir().resolve("worldvault-backups.properties")); }
         catch (IOException e) { preferenceError = e.getMessage(); }
-        net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientLifecycleEvents.CLIENT_STOPPING.register(client -> {
-            if (password != null) Arrays.fill(password, '\0');
-        });
         ServerLifecycleEvents.SERVER_STARTED.register(server -> {
             Path world = server.getSavePath(WorldSavePath.ROOT).toAbsolutePath().normalize();
             Path saves = MinecraftClient.getInstance().getLevelStorage().getSavesDirectory().toAbsolutePath().normalize();
@@ -113,12 +112,40 @@ public final class WorldVaultClient implements ClientModInitializer {
         });
     }
 
+    /** Finishes the last session's upload and running transfers before the process exits. Other queued work is skipped. */
+    public void finishTransfers(Runnable renderFrame) {
+        stopping = true;
+        try {
+            MinecraftServer stopped = disconnectedServer;
+            disconnectedServer = null;
+            if (stopped != null) {
+                // A window closed while joining never asked the server to stop.
+                worker.execute(() -> { if (stopped.getThread().isAlive() && stopped.isRunning()) stopped.stop(false); });
+                finishDisconnectedSession(stopped);
+            }
+            worker.shutdown();
+            if (worker.awaitTermination(250, TimeUnit.MILLISECONDS)) return;
+            QuitScreen screen = new QuitScreen();
+            transferScreen = screen;
+            MinecraftClient.getInstance().setScreen(screen);
+            while (!worker.isTerminated() && !screen.abandoned()) renderFrame.run();
+            if (!worker.isTerminated()) LOGGER.warn("WorldVault quit before its transfers finished; staged copies stay pending");
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        } catch (RuntimeException e) {
+            LOGGER.error("WorldVault could not finish its transfers before quitting", e);
+        } finally {
+            synchronized (this) { if (password != null) Arrays.fill(password, '\0'); }
+        }
+    }
+
     public <T> void task(Screen parent, String label, Callable<T> action, Consumer<T> success) {
         MinecraftClient client = MinecraftClient.getInstance();
         TaskScreen progress = new TaskScreen(label);
         transferScreen = progress;
         client.setScreen(progress);
         worker.execute(() -> {
+            if (stopping) return;
             try {
                 T value = action.call();
                 client.execute(() -> { transferScreen = null; success.accept(value); });
@@ -296,12 +323,16 @@ public final class WorldVaultClient implements ClientModInitializer {
         Map<UUID, Long> versions = new HashMap<>();
         for (var world : worlds) versions.put(world.backup().worldId(), backupGeneration(world.backup().worldId()));
         worker.execute(() -> {
+            if (stopping) return;
             Map<UUID, BackupStatus.Result> results = new HashMap<>();
             try (VaultStore store = openStore()) {
                 WorldArchive archive = new WorldArchive();
                 RevisionRepository repository = new RevisionRepository(store, archive);
-                List<SessionRecord> pending = new SessionManager(cache(), endpoint.identity(), repository, archive).pending();
+                SessionManager sessions = new SessionManager(cache(), endpoint.identity(), repository, archive);
+                List<SessionRecord> pending = sessions.pending();
+                reportUnreadable(sessions.unreadable());
                 for (var world : worlds) {
+                    if (stopping) return;
                     if (!matches(world.backup())) continue;
                     var setting = preferences().find(world.directory(), world.backup().endpoint(), world.backup().owner()).orElseThrow();
                     var open = openWorld(world.directory());
@@ -326,6 +357,15 @@ public final class WorldVaultClient implements ClientModInitializer {
                 callback.accept(results);
             });
         });
+    }
+
+    private void reportUnreadable(List<Path> sessions) {
+        MinecraftClient client = MinecraftClient.getInstance();
+        for (Path session : sessions) {
+            if (!reportedSessions.add(session)) continue;
+            client.execute(() -> client.getToastManager().add(SystemToast.create(client, SystemToast.Type.WORLD_BACKUP,
+                    Text.translatable("worldvault.unreadable_session"), Text.translatable("worldvault.unreadable_session_hint", session.getFileName().toString()))));
+        }
     }
 
     public void backupNow(WorldSetting world) {
@@ -418,10 +458,14 @@ public final class WorldVaultClient implements ClientModInitializer {
                     finishManagedSync(world);
                     client.setScreen(new MessageScreen(returned, "worldvault.in_use", Text.translatable("worldvault.sync_in_use", outcome.result().marker().name()), null));
                 }
-                case OFFLINE, MISSING_HISTORY -> {
+                case OFFLINE, BUSY, MISSING_HISTORY, CLOUD_FAILED -> {
                     finishManagedSync(world);
-                    client.setScreen(new MessageScreen(returned, "worldvault.error", Text.translatable(outcome.result().kind() == SyncCoordinator.Kind.OFFLINE
-                            ? "worldvault.sync_offline" : "worldvault.missing_history_hint"), null));
+                    client.setScreen(new MessageScreen(returned, "worldvault.error", switch (outcome.result().kind()) {
+                        case OFFLINE -> Text.translatable("worldvault.sync_offline");
+                        case BUSY -> Text.translatable("worldvault.sync_busy");
+                        case CLOUD_FAILED -> Text.translatable("worldvault.sync_cloud_failed", outcome.result().detail());
+                        default -> Text.translatable("worldvault.missing_history_hint");
+                    }, null));
                 }
             }
         });
@@ -540,6 +584,10 @@ public final class WorldVaultClient implements ClientModInitializer {
                 case OFFLINE -> client.setScreen(new ConfirmScreen(yes -> { if (yes) play.run(); else cancel.run(); },
                         Text.translatable("worldvault.offline"), Text.translatable("worldvault.offline_hint"),
                         Text.translatable("worldvault.play_anyway"), Text.translatable("gui.cancel")));
+                case BUSY -> client.setScreen(CloudConflictScreen.busy(() -> prepareOpen(parent, directory, play, action), play, cancel));
+                case CLOUD_FAILED -> client.setScreen(new ConfirmScreen(yes -> { if (yes) play.run(); else cancel.run(); },
+                        Text.translatable("worldvault.cloud_failed"), Text.translatable("worldvault.cloud_failed_hint", result.detail()),
+                        Text.translatable("worldvault.play_anyway"), Text.translatable("gui.cancel")));
                 case IN_USE -> client.setScreen(new ConfirmScreen(yes -> {
                     if (yes) prepareOpen(parent, directory, play, SyncCoordinator.Action.TAKE_OVER); else cancel.run();
                 }, Text.translatable("worldvault.in_use"), Text.translatable(result.marker().stale(java.time.Clock.systemUTC()) ? "worldvault.stale_hint" : "worldvault.in_use_hint",
@@ -628,7 +676,7 @@ public final class WorldVaultClient implements ClientModInitializer {
     }
 
     private void queueHeartbeats() {
-        if (!connected()) return;
+        if (stopping || !connected()) return;
         saving.forEach((server, state) -> {
             String directory = state.world.getFileName().toString();
             if (state.closed || !server.getThread().isAlive() || !syncEnabled(directory) || System.nanoTime() < state.nextHeartbeat
@@ -636,7 +684,7 @@ public final class WorldVaultClient implements ClientModInitializer {
             state.nextHeartbeat = System.nanoTime() + TimeUnit.MINUTES.toNanos(2);
             worker.execute(() -> {
                 try {
-                    if (state.closed || !server.getThread().isAlive()) return;
+                    if (stopping || state.closed || !server.getThread().isAlive()) return;
                     var setting = preferences().find(directory, endpoint.identity(), owner()).orElseThrow();
                     try (VaultStore store = openStore()) { syncCoordinator(store).heartbeat(setting, false); }
                 } catch (Exception e) {
@@ -654,7 +702,7 @@ public final class WorldVaultClient implements ClientModInitializer {
     public boolean pauseSnapshotDue(MinecraftServer server) {
         SaveState state = saving.get(server);
         UUID account = MinecraftClient.getInstance().getSession().getUuidOrNull();
-        if (state == null || opener == null || endpoint == null || preferences == null || account == null) return false;
+        if (stopping || state == null || opener == null || endpoint == null || preferences == null || account == null) return false;
         for (var world : server.getWorlds()) if (world.savingDisabled) return false;
         var setting = preferences.find(state.world.getFileName().toString(), endpoint.identity(), account).orElse(null);
         if (setting == null || !setting.enabled()) return false;
@@ -702,8 +750,9 @@ public final class WorldVaultClient implements ClientModInitializer {
         if (name.isBlank() || version.isBlank() || !data.contains("DataVersion", 3)) throw new IOException("Invalid world save metadata");
         try (VaultStore store = openStore()) {
             var setting = preferences().find(directory, endpoint.identity(), owner()).orElseThrow();
-            syncCoordinator(store).heartbeat(setting, false);
-            coordinator(store).backup(directory, source, name, version, data.getInt("DataVersion"), captured);
+            SyncCoordinator sync = syncCoordinator(store);
+            sync.heartbeat(setting, false);
+            coordinator(store).backup(directory, source, name, version, data.getInt("DataVersion"), captured, sync.keepAlive(setting));
             syncCoordinator(store).heartbeat(preferences().find(directory, endpoint.identity(), owner()).orElseThrow(), release);
             manualBackups.computeIfPresent(setting.worldId(), (id, status) -> status.kind() == BackupStatus.Kind.BACKUP_FAILED ? null : status);
         }

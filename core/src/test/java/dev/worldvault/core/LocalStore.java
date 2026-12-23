@@ -12,6 +12,8 @@ final class LocalStore implements VaultStore {
     boolean failDelete;
     boolean loseLease;
     boolean uncertainRename;
+    boolean failRead;
+    int failRenames;
 
     LocalStore(Path root) throws IOException { this.root = root; Files.createDirectories(root); }
     private Path resolve(String path) { return root.resolve(VaultStore.path(path)); }
@@ -20,7 +22,10 @@ final class LocalStore implements VaultStore {
         try (var paths = Files.list(resolve(directory))) { return paths.map(p -> p.getFileName().toString()).toList(); }
     }
     @Override public void mkdirs(String directory) throws IOException { Files.createDirectories(resolve(directory)); }
-    @Override public InputStream read(String path) throws IOException { return Files.newInputStream(resolve(path)); }
+    @Override public InputStream read(String path) throws IOException {
+        if (failRead && path.endsWith(".wva")) throw new IOException("NAS read failed");
+        return Files.newInputStream(resolve(path));
+    }
     @Override public Upload upload(String path) throws IOException {
         FileChannel channel = FileChannel.open(resolve(path), StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE);
         return new Upload() {
@@ -34,6 +39,7 @@ final class LocalStore implements VaultStore {
         };
     }
     @Override public void rename(String source, String target) throws IOException {
+        if (failRenames > 0) { failRenames--; throw new IOException("Rename failed"); }
         Files.move(resolve(source), resolve(target));
         if (uncertainRename) throw new IOException("Connection lost after rename");
     }
@@ -46,8 +52,8 @@ final class LocalStore implements VaultStore {
         FileChannel channel = FileChannel.open(resolve(path), StandardOpenOption.CREATE, StandardOpenOption.WRITE);
         FileLock lock;
         try { lock = channel.tryLock(); }
-        catch (OverlappingFileLockException e) { channel.close(); throw new IOException("World is busy", e); }
-        if (lock == null) { channel.close(); throw new IOException("World is busy"); }
+        catch (OverlappingFileLockException e) { channel.close(); throw new BusyException(e); }
+        if (lock == null) { channel.close(); throw new BusyException(null); }
         return new Lease() {
             boolean lost;
             public void check() throws IOException {

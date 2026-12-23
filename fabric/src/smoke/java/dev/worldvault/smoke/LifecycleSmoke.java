@@ -62,6 +62,7 @@ public final class LifecycleSmoke implements ClientModInitializer {
     private Path replacedAside;
     private boolean replacedSentinel;
     private boolean replacedBackupMoved;
+    private volatile boolean quitScreenShown;
 
     @Override public void onInitializeClient() {
         if (!Boolean.getBoolean("worldvault.smoke")) return;
@@ -120,6 +121,9 @@ public final class LifecycleSmoke implements ClientModInitializer {
             } else if (phase == 50 && client.currentScreen instanceof SelectWorldScreen screen) {
                 phase = 51;
                 findButton(screen, "selectWorld.create").onPress();
+            } else if (phase == 50 && client.currentScreen instanceof CreateWorldScreen) {
+                // Vanilla skips Select World when there are no saves yet.
+                phase = 51;
             } else if (phase == 51 && client.currentScreen instanceof CreateWorldScreen screen) {
                 require(!((CloudSaveChoice) screen).worldvault$cloudSave(), "Cloud Save must default off");
                 var cloud = cloudSaveButton(screen);
@@ -979,7 +983,13 @@ public final class LifecycleSmoke implements ClientModInitializer {
                         .findFirst().orElse(null);
                 if (copy == null || !worldListContains(selectScreen, copy.directory())) return;
                 System.out.println("WorldVault smoke: failed Keep both swap refreshed the preserved copy");
-                finish(client, "PASS");
+                phase = 1013;
+                ticks = 0;
+                require(openFromList(selectScreen), "Could not reopen the world for the quit scenario");
+            } else if (phase == 1013 && client.currentScreen instanceof dev.worldvault.fabric.CloudConflictScreen screen) {
+                findButton(screen, "worldvault.use_cloud").onPress();
+            } else if (phase == 1013 && playing(client) && ++ticks > 20) {
+                closeWindowInsideWorld(client);
             }
         } catch (Throwable error) { error.printStackTrace(); finish(client, "FAIL phase " + phase + ": " + error); }
     }
@@ -1195,6 +1205,39 @@ public final class LifecycleSmoke implements ClientModInitializer {
         } finally {
             WorldArchive.deleteTree(root);
         }
+    }
+
+    /** Closes the game from inside a world; the JVM must stay alive until that session is published. */
+    private void closeWindowInsideWorld(MinecraftClient client) throws Exception {
+        long before = repository.latest(preference().worldId());
+        restoreReplacedFixture();
+        Path result = FabricLoader.getInstance().getGameDir().resolve("smoke-result.txt");
+        // Queued ahead of the final backup so the upload cannot win the race against process exit.
+        ((java.util.concurrent.ExecutorService) get(WorldVaultClient.instance(), "worker")).execute(() -> {
+            try {
+                Thread.sleep(2000);
+                com.mojang.blaze3d.systems.RenderSystem.recordRenderCall(() -> {
+                    quitScreenShown = client.currentScreen instanceof dev.worldvault.fabric.QuitScreen;
+                    try { screenshotFrame(client, "quit-finishing-backup.png"); }
+                    catch (java.io.IOException e) { e.printStackTrace(); }
+                });
+                Thread.sleep(1000);
+            } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+        });
+        Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+            String outcome;
+            try {
+                long after = repository.latest(preference().worldId());
+                require(after > before, "Closing the window inside a world lost its final backup");
+                require(quitScreenShown, "Quitting did not show transfer progress");
+                require(preference().revision() == after, "Final backup was not confirmed before exit");
+                outcome = "PASS";
+            } catch (Throwable error) { outcome = "FAIL quit: " + error; }
+            try { Files.writeString(result, outcome + "\n"); }
+            catch (java.io.IOException error) { error.printStackTrace(); }
+        }));
+        phase = 99;
+        client.scheduleStop();
     }
 
     private void finish(MinecraftClient client, String result) {

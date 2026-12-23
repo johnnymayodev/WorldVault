@@ -1,5 +1,6 @@
 package dev.worldvault.smb;
 
+import com.hierynomus.mserref.NtStatus;
 import com.hierynomus.msdtyp.AccessMask;
 import com.hierynomus.msfscc.FileAttributes;
 import com.hierynomus.msfscc.fileinformation.FileStandardInformation;
@@ -148,8 +149,12 @@ public final class SmbVaultStore implements VaultStore {
     }
 
     @Override public Lease acquire(String path) throws IOException {
-        File file = open(path, EnumSet.of(AccessMask.GENERIC_READ, AccessMask.GENERIC_WRITE),
-                EnumSet.noneOf(SMB2ShareAccess.class), SMB2CreateDisposition.FILE_OPEN_IF);
+        File file;
+        try {
+            file = share.openFile(remote(path), EnumSet.of(AccessMask.GENERIC_READ, AccessMask.GENERIC_WRITE),
+                    EnumSet.of(FileAttributes.FILE_ATTRIBUTE_NORMAL), EnumSet.noneOf(SMB2ShareAccess.class),
+                    SMB2CreateDisposition.FILE_OPEN_IF, EnumSet.of(SMB2CreateOptions.FILE_NON_DIRECTORY_FILE));
+        } catch (RuntimeException e) { throw lockFailure(e); }
         return new Lease() {
             boolean lost;
             public synchronized void check() throws IOException {
@@ -232,6 +237,11 @@ public final class SmbVaultStore implements VaultStore {
             try { socket.connect(address, CONNECT_TIMEOUT); return socket; }
             catch (IOException e) { socket.close(); throw e; }
         }
+    }
+
+    static IOException lockFailure(RuntimeException e) {
+        return e instanceof SMBApiException smb && smb.getStatus() == NtStatus.STATUS_SHARING_VIOLATION
+                ? new BusyException(e) : failure(e);
     }
 
     private static IOException failure(Exception e) {

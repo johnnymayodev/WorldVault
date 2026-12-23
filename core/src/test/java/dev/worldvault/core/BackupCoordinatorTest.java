@@ -155,15 +155,20 @@ class BackupCoordinatorTest {
         assertEquals(leftover, SessionRecord.load(root.resolve("replaced/published-" + leftover.id())));
     }
 
-    @Test void incompleteCaptureIsPreservedWithoutBlockingTheNextCleanBackup() throws Exception {
+    @Test void interruptedCaptureIsRetiredOnlyAfterTheNextSuccessfulBackup() throws Exception {
         var setting = preferences.toggle("World", "nas", owner, true);
-        Files.delete(world.resolve("level.dat"));
-        assertThrows(IOException.class, this::backup);
-        assertEquals(SessionRecord.State.PREPARING, sessions.pending().get(0).state());
+        var interrupted = new SessionRecord(UUID.randomUUID(), "nas", new Revision(setting.worldId(), 1, "World", "1.20.1", 3465, owner), 0, SessionRecord.State.PREPARING);
+        interrupted.save(sessions.directory(interrupted));
+        Files.writeString(sessions.directory(interrupted).resolve("import.wva"), "partial");
         Files.writeString(world.resolve("level.dat"), "next clean save");
+        store.failUpload = true;
+        assertThrows(IOException.class, this::backup);
+        assertTrue(sessions.pending().contains(interrupted));
+        store.failUpload = false;
         backup();
-        assertEquals(1, repository.latest(setting.worldId()));
-        assertEquals(1, sessions.pending().size());
+        assertEquals(2, repository.latest(setting.worldId()));
+        assertTrue(sessions.pending().isEmpty());
+        assertEquals("partial", Files.readString(root.resolve("replaced/incomplete-" + interrupted.id() + "/import.wva")));
         assertEquals("next clean save", Files.readString(world.resolve("level.dat")));
     }
 
@@ -197,4 +202,43 @@ class BackupCoordinatorTest {
         assertEquals(pending, sessions.pending());
     }
 
+    @Test void failedCaptureLeavesNoStagingAndReportsAResumedWorldFirst() throws Exception {
+        preferences.toggle("World", "nas", owner, true);
+        Files.delete(world.resolve("level.dat"));
+        var failure = assertThrows(IOException.class, this::backup);
+        assertTrue(failure.getMessage().contains("level.dat"));
+        var resumed = new IOException("world resumed");
+        assertSame(resumed, assertThrows(IOException.class,
+                () -> backups.backup("World", world, "World", "1.20.1", 3465, () -> { throw resumed; })));
+        assertEquals(1, resumed.getSuppressed().length);
+        try (var left = Files.list(root.resolve("cache"))) { assertEquals(0, left.count()); }
+        Files.writeString(world.resolve("level.dat"), "back");
+        backup();
+    }
+
+    @Test void unreadableSessionDoesNotBlockOtherBackups() throws Exception {
+        var setting = preferences.toggle("World", "nas", owner, true);
+        Path truncated = Files.createDirectories(root.resolve("cache/" + UUID.randomUUID()));
+        Files.writeString(truncated.resolve("session.properties"), "format=1\n");
+        Path malformed = Files.createDirectories(root.resolve("cache/" + UUID.randomUUID()));
+        Files.writeString(malformed.resolve("session.properties"), "name=\\user\n");
+        var copied = new SessionRecord(UUID.randomUUID(), "nas", new Revision(setting.worldId(), 1, "World", "1.20.1", 3465, owner), 0, SessionRecord.State.READY);
+        Path copy = root.resolve("cache/safety copy");
+        copied.save(copy);
+        backup();
+        assertEquals(1, repository.latest(setting.worldId()));
+        assertTrue(sessions.pending().isEmpty());
+        assertEquals(Set.of(truncated, malformed, copy), Set.copyOf(sessions.unreadable()));
+        assertTrue(Files.exists(truncated.resolve("session.properties")));
+    }
+
+    @Test void publicationBeatsWhileTheLeaseIsHeld() throws Exception {
+        preferences.toggle("World", "nas", owner, true);
+        int[] beats = {0};
+        backups.backup("World", world, "World", "1.20.1", 3465, () -> { }, lease -> {
+            assertDoesNotThrow(lease::check);
+            beats[0]++;
+        });
+        assertTrue(beats[0] > 2);
+    }
 }

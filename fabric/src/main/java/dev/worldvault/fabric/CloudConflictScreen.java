@@ -7,9 +7,15 @@ import net.minecraft.text.Text;
 public final class CloudConflictScreen extends ConfirmScreen {
     private final Runnable cancel;
     public CloudConflictScreen(Runnable keepBoth, Runnable useCloud, Runnable cancel) {
-        super(keep -> { if (keep) keepBoth.run(); else useCloud.run(); }, Text.translatable("worldvault.diverged"),
-                Text.translatable("worldvault.diverged_hint"), Text.translatable("worldvault.keep_both"), Text.translatable("worldvault.use_cloud"));
+        this("worldvault.diverged", "worldvault.diverged_hint", "worldvault.keep_both", keepBoth, "worldvault.use_cloud", useCloud, cancel);
+    }
+    private CloudConflictScreen(String title, String hint, String first, Runnable onFirst, String second, Runnable onSecond, Runnable cancel) {
+        super(yes -> { if (yes) onFirst.run(); else onSecond.run(); }, Text.translatable(title), Text.translatable(hint),
+                Text.translatable(first), Text.translatable(second));
         this.cancel = cancel;
+    }
+    public static CloudConflictScreen busy(Runnable retry, Runnable play, Runnable cancel) {
+        return new CloudConflictScreen("worldvault.busy", "worldvault.busy_hint", "worldvault.try_again", retry, "worldvault.play_anyway", play, cancel);
     }
     @Override protected void addButtons(int y) {
         addButton(ButtonWidget.builder(yesText, b -> callback.accept(true)).dimensions(width / 2 - 155, y, 100, 20).build());

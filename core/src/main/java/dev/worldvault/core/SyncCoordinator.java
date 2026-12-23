@@ -7,11 +7,19 @@ import java.util.*;
 import java.util.function.Predicate;
 
 public final class SyncCoordinator {
-    public enum Kind { PLAY, OFFLINE, IN_USE, DIVERGED, MISSING_HISTORY }
+    public enum Kind { PLAY, OFFLINE, BUSY, CLOUD_FAILED, IN_USE, DIVERGED, MISSING_HISTORY }
     public enum Action { CHECK, TAKE_OVER, KEEP_BOTH, USE_CLOUD, NEW_HISTORY }
-    public record Result(Kind kind, CheckoutMarker marker) {
-        public static Result of(Kind kind) { return new Result(kind, null); }
+    public record Result(Kind kind, CheckoutMarker marker, String detail) {
+        public static Result of(Kind kind) { return new Result(kind, null, ""); }
+        private static Result cloudFailed(IOException e) {
+            return new Result(Kind.CLOUD_FAILED, null, e.getMessage() == null ? "" : e.getMessage());
+        }
     }
+    /** The cloud copy could not be fetched. Nothing local has been moved yet. */
+    private static final class CloudReadException extends IOException {
+        CloudReadException(IOException cause) { super(cause.getMessage(), cause); }
+    }
+    private static final Duration REFRESH_INTERVAL = Duration.ofMinutes(2);
     @FunctionalInterface public interface Move { void move(Path source, Path target) throws IOException; }
     @FunctionalInterface public interface LocalCheck { void check(String directory) throws IOException; }
     private final BackupPreferences preferences;
@@ -84,6 +92,7 @@ public final class SyncCoordinator {
         if (!opening) localCheck.check(directory);
         VaultStore.Lease lease;
         try { lease = repository.lock(setting.worldId()); }
+        catch (VaultStore.BusyException e) { return Result.of(Kind.BUSY); }
         catch (IOException e) { return Result.of(Kind.OFFLINE); }
         try (lease) {
             CheckoutMarker marker;
@@ -91,28 +100,31 @@ public final class SyncCoordinator {
             try { marker = repository.readCheckout(setting.worldId(), lease); }
             catch (IOException e) { return Result.of(Kind.OFFLINE); }
             if (marker != null && !device.id().equals(marker.device()) && (opening ? action != Action.TAKE_OVER : !marker.stale(clock))) {
-                return new Result(Kind.IN_USE, marker);
+                return new Result(Kind.IN_USE, marker, "");
             }
-            if (action == Action.TAKE_OVER) checkout(setting, lease);
+            if (action == Action.TAKE_OVER) {
+                try { checkout(setting, lease); }
+                catch (IOException e) { return Result.cloudFailed(e); }
+            }
             boolean guardedWorld = guarded.test(directory);
             boolean conflict = false;
-            List<SessionRecord> conflicts = new ArrayList<>();
+            List<SessionRecord> superseded = new ArrayList<>();
             for (var pending : sessions.pending()) {
                 if (!pending.revision().worldId().equals(setting.worldId())) continue;
-                if (pending.state() == SessionRecord.State.CONFLICT) { conflict = true; conflicts.add(pending); continue; }
-                if (guardedWorld) continue;
+                if (pending.state() == SessionRecord.State.CONFLICT) { conflict = true; superseded.add(pending); continue; }
+                if (guardedWorld) { superseded.add(pending); continue; }
                 if (pending.state() == SessionRecord.State.PUBLISHING && pending.revision().number() <= setting.revision()) {
                     sessions.retire(pending, replaced.resolve("published-" + pending.id()));
                     continue;
                 }
-                if (pending.state() != SessionRecord.State.READY && pending.state() != SessionRecord.State.PUBLISHING) continue;
+                if (pending.state() != SessionRecord.State.READY && pending.state() != SessionRecord.State.PUBLISHING) { superseded.add(pending); continue; }
                 var previous = setting;
                 try (var recovered = sessions.recover(pending, version, dataVersion, owner, lease)) {
                     recovered.publish(() -> preferences.published(previous, pending.revision().number(), recovered.fingerprint()));
                     setting = preferences.find(directory, endpoint, owner).orElseThrow();
                 } catch (RevisionRepository.ConflictException e) {
                     conflict = true;
-                    conflicts.add(pending.withState(SessionRecord.State.CONFLICT));
+                    superseded.add(pending.withState(SessionRecord.State.CONFLICT));
                 } catch (IOException e) { return Result.of(Kind.OFFLINE); }
             }
             try { latest = repository.latest(setting.worldId()); }
@@ -125,10 +137,14 @@ public final class SyncCoordinator {
                     return Result.of(Kind.DIVERGED);
                 }
                 if (action == Action.KEEP_BOTH) copyLocal(world);
-                downloadSwap(setting, world, latest, lease, conflicts);
+                try { downloadSwap(setting, world, latest, lease, superseded); }
+                catch (CloudReadException e) { return Result.cloudFailed(e); }
                 setting = preferences.find(directory, endpoint, owner).orElseThrow();
             }
-            if (opening) checkout(setting, lease);
+            if (opening) {
+                try { checkout(setting, lease); }
+                catch (IOException e) { return Result.cloudFailed(e); }
+            }
             return Result.of(Kind.PLAY);
         }
     }
@@ -148,6 +164,19 @@ public final class SyncCoordinator {
         }
     }
 
+    /** Refreshes this device's marker under an already held lease. Failures never interrupt the publication. */
+    public LeaseHeartbeat keepAlive(BackupPreferences.Setting setting) {
+        Instant[] refreshed = {clock.instant()};
+        return lease -> {
+            if (clock.instant().isBefore(refreshed[0].plus(REFRESH_INTERVAL))) return;
+            refreshed[0] = clock.instant();
+            try {
+                var marker = repository.readCheckout(setting.worldId(), lease);
+                if (marker == null || device.id().equals(marker.device())) checkout(setting, lease);
+            } catch (IOException ignored) { }
+        };
+    }
+
     private Path staging() throws IOException { return createStaging(cache, UUID.randomUUID()); }
 
     static Path createStaging(Path cache, UUID id) throws IOException {
@@ -158,14 +187,19 @@ public final class SyncCoordinator {
     }
 
     private void downloadSwap(BackupPreferences.Setting setting, Path world, long latest, VaultStore.Lease lease,
-                              List<SessionRecord> conflicts) throws IOException {
+                              List<SessionRecord> superseded) throws IOException {
         Path staging = staging();
         Path extractedWorld = staging.resolve("world");
         try {
-            Revision expected = repository.inspect(setting.worldId(), latest);
+            Revision expected;
+            try { expected = repository.inspect(setting.worldId(), latest); }
+            catch (IOException e) { throw new CloudReadException(e); }
             SessionManager.compatible(expected, version, dataVersion, owner);
-            var extracted = repository.downloadWorld(setting.worldId(), latest, extractedWorld, lease);
-            if (!expected.equals(extracted.revision())) throw new IOException("World metadata changed during download");
+            WorldArchive.Extracted extracted;
+            try {
+                extracted = repository.downloadWorld(setting.worldId(), latest, extractedWorld, lease);
+                if (!expected.equals(extracted.revision())) throw new IOException("World metadata changed during download");
+            } catch (IOException e) { throw new CloudReadException(e); }
             localCheck.check(setting.directory());
             Files.createDirectories(replaced);
             Path original = replaced.resolve(setting.directory() + "-" + clock.millis() + "-" + UUID.randomUUID());
@@ -175,7 +209,7 @@ public final class SyncCoordinator {
             try {
                 move.move(extractedWorld, world);
                 installed = true;
-                for (var conflict : conflicts) {
+                for (var conflict : superseded) {
                     move.move(sessions.directory(conflict), replaced.resolve("conflict-" + conflict.id()));
                     preserved.add(conflict);
                 }

@@ -5,6 +5,8 @@ import java.nio.file.*;
 import java.util.*;
 
 public final class SessionManager {
+    private static final System.Logger LOGGER = System.getLogger("WorldVault.SessionManager");
+    private static final Set<Path> REPORTED = java.util.concurrent.ConcurrentHashMap.newKeySet();
     private final Path cache;
     private final String endpoint;
     private final RevisionRepository repository;
@@ -18,14 +20,28 @@ public final class SessionManager {
         Files.createDirectories(this.cache);
     }
 
-    public List<SessionRecord> pending() throws IOException {
+    /** Readable records for this endpoint. Unreadable ones are left on disk and listed by {@link #unreadable()}. */
+    public List<SessionRecord> pending() throws IOException { return scan(new ArrayList<>()); }
+
+    public List<Path> unreadable() throws IOException {
+        List<Path> unreadable = new ArrayList<>();
+        scan(unreadable);
+        return List.copyOf(unreadable);
+    }
+
+    private List<SessionRecord> scan(List<Path> unreadable) throws IOException {
         List<SessionRecord> records = new ArrayList<>();
         try (var paths = Files.list(cache)) {
             for (Path directory : paths.filter(Files::isDirectory).toList()) {
                 if (Files.exists(directory.resolve("session.properties"))) {
-                    SessionRecord record = SessionRecord.load(directory);
-                    if (!directory.getFileName().toString().equals(record.id().toString())) throw new IOException("Session ID mismatch");
-                    if (record.endpoint().equals(endpoint)) records.add(record);
+                    try {
+                        SessionRecord record = SessionRecord.load(directory);
+                        if (!directory.getFileName().toString().equals(record.id().toString())) throw new IOException("Session ID mismatch");
+                        if (record.endpoint().equals(endpoint)) records.add(record);
+                    } catch (IOException e) {
+                        unreadable.add(directory);
+                        if (REPORTED.add(directory)) LOGGER.log(System.Logger.Level.WARNING, "WorldVault skipped an unreadable session record in " + directory, e);
+                    }
                 }
             }
         }
@@ -64,11 +80,27 @@ public final class SessionManager {
             try (OutputStream output = Files.newOutputStream(captured)) { archive.capture(source, active.record.revision(), output); }
             try (InputStream input = Files.newInputStream(captured)) { archive.extract(input, active.world()); }
             Files.delete(captured);
+        } catch (IOException | RuntimeException e) {
+            // A resumed world explains a torn capture better than the file error it caused.
             try { confirmation.confirm(); }
-            catch (IOException e) { active.close(); WorldArchive.deleteTree(directory(active.record)); throw e; }
+            catch (IOException reason) { reason.addSuppressed(e); throw discard(active, reason); }
+            throw discard(active, e instanceof IOException io ? io : new IOException("World could not be captured: " + e.getMessage(), e));
+        }
+        try { confirmation.confirm(); }
+        catch (IOException e) { throw discard(active, e); }
+        try {
             active.savedAndClosed();
             return active;
         } catch (IOException e) { active.close(); throw e; }
+    }
+
+    /** Removes a staging copy created by this capture; the source world is untouched. */
+    private IOException discard(Active active, IOException failure) {
+        try { active.close(); }
+        catch (IOException e) { failure.addSuppressed(e); }
+        try { WorldArchive.deleteTree(directory(active.record)); }
+        catch (IOException e) { failure.addSuppressed(e); }
+        return failure;
     }
 
     public Active recover(SessionRecord record, String minecraftVersion, int dataVersion, UUID owner) throws IOException {
@@ -164,12 +196,15 @@ public final class SessionManager {
 
         public void publish() throws IOException { publish(() -> { }); }
 
-        public void publish(PublicationConfirmation confirmation) throws IOException {
+        public void publish(PublicationConfirmation confirmation) throws IOException { publish(confirmation, LeaseHeartbeat.NONE); }
+
+        public void publish(PublicationConfirmation confirmation, LeaseHeartbeat heartbeat) throws IOException {
             ensureOpen();
             if (record.state() != SessionRecord.State.READY && record.state() != SessionRecord.State.PUBLISHING) {
                 throw new IOException("Reopen and cleanly save the recovered world before publishing");
             }
             lease.check();
+            heartbeat.beat(lease);
             Path captured = directory(record).resolve("revision.wva");
             if (record.state() != SessionRecord.State.PUBLISHING || !Files.isRegularFile(captured)) {
                 try (OutputStream output = Files.newOutputStream(captured)) { fingerprint = archive.capture(world(), record.revision(), output); }
@@ -177,7 +212,7 @@ public final class SessionManager {
             }
             record = record.withState(SessionRecord.State.PUBLISHING);
             record.save(directory(record));
-            try { repository.publish(captured, record.revision(), record.base(), lease); }
+            try { repository.publish(captured, record.revision(), record.base(), lease, heartbeat); }
             catch (RevisionRepository.ConflictException e) {
                 record = record.withState(SessionRecord.State.CONFLICT);
                 record.save(directory(record));

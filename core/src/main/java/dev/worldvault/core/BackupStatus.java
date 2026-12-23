@@ -17,6 +17,7 @@ public final class BackupStatus {
             for (SessionRecord record : pending) {
                 if (!record.endpoint().equals(setting.endpoint()) || !record.revision().owner().equals(setting.owner())
                         || !record.revision().worldId().equals(setting.worldId())) continue;
+                if (record.state() == SessionRecord.State.PREPARING) continue;
                 if (record.state() == SessionRecord.State.PUBLISHING && record.revision().number() <= setting.revision()) continue;
                 if (record.state() != SessionRecord.State.READY && record.state() != SessionRecord.State.PUBLISHING)
                     return new Result(Kind.RECOVERY_NEEDED);

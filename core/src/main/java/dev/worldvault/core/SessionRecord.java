@@ -40,8 +40,8 @@ public record SessionRecord(UUID id, String endpoint, Revision revision, long ba
 
     public static SessionRecord load(Path directory) throws IOException {
         Properties p = new Properties();
-        try (InputStream input = Files.newInputStream(directory.resolve("session.properties"))) { p.load(input); }
-        try {
+        try (InputStream input = Files.newInputStream(directory.resolve("session.properties"))) {
+            p.load(input);
             if (!"1".equals(p.getProperty("format"))) throw new IOException("Unsupported session format");
             Revision revision = new Revision(UUID.fromString(p.getProperty("world")), Long.parseLong(p.getProperty("revision")),
                     p.getProperty("name"), p.getProperty("minecraft"), Integer.parseInt(p.getProperty("dataVersion")),

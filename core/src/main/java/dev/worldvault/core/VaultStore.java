@@ -28,6 +28,13 @@ public interface VaultStore extends AutoCloseable {
         @Override void close() throws IOException;
     }
 
+    /** Another client holds the exclusive handle; the NAS itself is reachable. */
+    final class BusyException extends IOException {
+        public BusyException(Throwable cause) {
+            super("Another device is transferring this cloud world. Wait for it to finish, then try again.", cause);
+        }
+    }
+
     static String path(String path) {
         if (path == null || path.isBlank() || path.startsWith("/") || path.contains("\\")
                 || path.contains(":") || path.indexOf('\0') >= 0) {

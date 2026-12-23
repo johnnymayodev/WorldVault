@@ -269,12 +269,13 @@ class SyncCoordinatorTest {
     @Test void guardedWorldStillDownloadsNewerCloudRevision() throws Exception {
         cleanAtOne();
         try (var active = sessions.backupWorld(world, new Revision(setting().worldId(), 2, "World", "1.20.1", 3465, owner))) { }
-        var pending = sessions.pending();
+        var pending = sessions.pending().get(0);
         publish(2, "cloud");
         assertEquals(PLAY, sync("World"::equals).prepareOpen("World", world).kind());
         assertEquals("cloud", Files.readString(world.resolve("level.dat")));
         assertEquals(2, setting().revision());
-        assertEquals(pending, sessions.pending());
+        assertTrue(sessions.pending().isEmpty());
+        assertEquals(pending, SessionRecord.load(root.resolve("replaced/conflict-" + pending.id())));
     }
 
     @Test void readyPendingIsRetriedBeforeComparing() throws Exception {
@@ -298,8 +299,12 @@ class SyncCoordinatorTest {
         cleanAtOne(); publish(2, "cloud");
         Path remote = root.resolve("nas/WorldVault/" + setting().worldId() + "/00000000000000000002.wva");
         byte[] bytes = Files.readAllBytes(remote); bytes[bytes.length - 8] ^= 1; Files.write(remote, bytes);
-        assertThrows(IOException.class, () -> sync().prepareOpen("World", world));
+        var result = sync().prepareOpen("World", world);
+        assertEquals(CLOUD_FAILED, result.kind());
+        assertFalse(result.detail().isEmpty());
         assertEquals("local", Files.readString(world.resolve("level.dat")));
+        assertEquals(1, setting().revision());
+        assertNoStaging();
     }
     @Test void failedSecondMoveRollsBackOriginal() throws Exception {
         cleanAtOne(); publish(2, "cloud");
@@ -614,4 +619,67 @@ class SyncCoordinatorTest {
         assertEquals("local", Files.readString(sessions.world(pending.get(0)).resolve("level.dat")));
     }
 
+    @Test void worldLockedByAnotherTransferIsBusyRatherThanOffline() throws Exception {
+        cleanAtOne();
+        try (var lease = repository.lock(setting().worldId())) {
+            assertEquals(BUSY, sync().prepareOpen("World", world).kind());
+            assertEquals(BUSY, sync().syncOnly("World", world, CHECK).kind());
+        }
+        assertEquals(PLAY, sync().prepareOpen("World", world).kind());
+    }
+
+    @Test void failedCheckoutWriteStillOffersTheLocalCopy() throws Exception {
+        cleanAtOne();
+        store.failUpload = true;
+        assertEquals(CLOUD_FAILED, sync().prepareOpen("World", world).kind());
+        assertEquals(CLOUD_FAILED, sync().prepareOpen("World", world, TAKE_OVER).kind());
+        assertEquals("local", Files.readString(world.resolve("level.dat")));
+    }
+
+    @Test void failedCloudReadStillOffersTheLocalCopy() throws Exception {
+        cleanAtOne(); publish(2, "cloud");
+        store.failRead = true;
+        assertEquals(CLOUD_FAILED, sync().prepareOpen("World", world).kind());
+        assertEquals("local", Files.readString(world.resolve("level.dat")));
+        assertEquals(1, setting().revision());
+        assertNoStaging();
+    }
+
+    @Test void useCloudOnGuardedWorldRetiresObsoleteSnapshotSoLaterProgressUploads() throws Exception {
+        cleanAtOne();
+        try (var active = sessions.backupWorld(world, new Revision(setting().worldId(), 2, "World", "1.20.1", 3465, owner))) { }
+        publish(2, "cloud"); publish(3, "newer cloud");
+        Files.writeString(world.resolve("level.dat"), "offline");
+        assertEquals(PLAY, sync("World"::equals).prepareOpen("World", world, USE_CLOUD).kind());
+        assertTrue(sessions.pending().isEmpty());
+        Files.writeString(world.resolve("level.dat"), "played after download");
+        new BackupCoordinator(preferences, repository, sessions, "nas", owner, root.resolve("replaced"))
+                .backup("World", world, "World", "1.20.1", 3465);
+        assertEquals(4, repository.latest(setting().worldId()));
+    }
+
+    @Test void keepAliveRefreshesOnlyOwnMarkerAfterTheInterval() throws Exception {
+        cleanAtOne(); sync().prepareOpen("World", world);
+        Instant start = clock.instant();
+        Instant[] now = {start};
+        clock = new Clock() {
+            public ZoneId getZone() { return ZoneOffset.UTC; }
+            public Clock withZone(ZoneId zone) { return this; }
+            public Instant instant() { return now[0]; }
+        };
+        var heartbeat = sync().keepAlive(setting());
+        try (var lease = repository.lock(setting().worldId())) {
+            now[0] = start.plusSeconds(60);
+            heartbeat.beat(lease);
+            assertEquals(start, repository.readCheckout(setting().worldId(), lease).heartbeat());
+            now[0] = start.plusSeconds(900);
+            heartbeat.beat(lease);
+            assertEquals(now[0], repository.readCheckout(setting().worldId(), lease).heartbeat());
+            var foreign = new CheckoutMarker(UUID.randomUUID(), "Other", start, start, 1);
+            repository.writeCheckout(setting().worldId(), foreign, lease);
+            now[0] = start.plusSeconds(1800);
+            heartbeat.beat(lease);
+            assertEquals(foreign, repository.readCheckout(setting().worldId(), lease));
+        }
+    }
 }

@@ -1,5 +1,8 @@
 package dev.worldvault.smb;
 
+import com.hierynomus.mserref.NtStatus;
+import com.hierynomus.mssmb2.SMB2MessageCommandCode;
+import com.hierynomus.mssmb2.SMBApiException;
 import dev.worldvault.core.VaultStore;
 import org.junit.jupiter.api.*;
 import java.io.*;
@@ -43,6 +46,14 @@ class SmbVaultStoreTest {
         FakeStore store = new FakeStore();
         SmbVaultStore.testConnection(store);
         assertTrue(store.files.isEmpty());
+    }
+
+    @Test void onlySharingViolationsMeanTheWorldIsBusy() {
+        for (var status : List.of(NtStatus.STATUS_SHARING_VIOLATION, NtStatus.STATUS_ACCESS_DENIED)) {
+            var failure = SmbVaultStore.lockFailure(new SMBApiException(status.getValue(), SMB2MessageCommandCode.SMB2_CREATE, null));
+            assertEquals(status == NtStatus.STATUS_SHARING_VIOLATION, failure instanceof VaultStore.BusyException);
+        }
+        assertFalse(SmbVaultStore.lockFailure(new IllegalStateException("disconnected")) instanceof VaultStore.BusyException);
     }
 
     private static final class FakeStore implements VaultStore {

@@ -3,7 +3,7 @@ package dev.worldvault.fabric;
 import net.minecraft.client.gui.DrawContext;
 import net.minecraft.text.Text;
 
-public final class TaskScreen extends VaultScreen {
+public class TaskScreen extends VaultScreen {
     private volatile Text progress = Text.empty();
     public void progress(String phase, long bytes) {
         progress = Text.translatable("worldvault.progress." + phase, String.format(java.util.Locale.ROOT, "%.1f", bytes / 1048576.0));
