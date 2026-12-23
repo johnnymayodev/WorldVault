@@ -269,12 +269,13 @@ class SyncCoordinatorTest {
     @Test void guardedWorldStillDownloadsNewerCloudRevision() throws Exception {
         cleanAtOne();
         try (var active = sessions.backupWorld(world, new Revision(setting().worldId(), 2, "World", "1.20.1", 3465, owner))) { }
-        var pending = sessions.pending();
+        var pending = sessions.pending().get(0);
         publish(2, "cloud");
         assertEquals(PLAY, sync("World"::equals).prepareOpen("World", world).kind());
         assertEquals("cloud", Files.readString(world.resolve("level.dat")));
         assertEquals(2, setting().revision());
-        assertEquals(pending, sessions.pending());
+        assertTrue(sessions.pending().isEmpty());
+        assertEquals(pending, SessionRecord.load(root.resolve("replaced/conflict-" + pending.id())));
     }
 
     @Test void readyPendingIsRetriedBeforeComparing() throws Exception {
@@ -642,6 +643,19 @@ class SyncCoordinatorTest {
         assertEquals("local", Files.readString(world.resolve("level.dat")));
         assertEquals(1, setting().revision());
         assertNoStaging();
+    }
+
+    @Test void useCloudOnGuardedWorldRetiresObsoleteSnapshotSoLaterProgressUploads() throws Exception {
+        cleanAtOne();
+        try (var active = sessions.backupWorld(world, new Revision(setting().worldId(), 2, "World", "1.20.1", 3465, owner))) { }
+        publish(2, "cloud"); publish(3, "newer cloud");
+        Files.writeString(world.resolve("level.dat"), "offline");
+        assertEquals(PLAY, sync("World"::equals).prepareOpen("World", world, USE_CLOUD).kind());
+        assertTrue(sessions.pending().isEmpty());
+        Files.writeString(world.resolve("level.dat"), "played after download");
+        new BackupCoordinator(preferences, repository, sessions, "nas", owner, root.resolve("replaced"))
+                .backup("World", world, "World", "1.20.1", 3465);
+        assertEquals(4, repository.latest(setting().worldId()));
     }
 
 }

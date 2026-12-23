@@ -107,23 +107,23 @@ public final class SyncCoordinator {
             }
             boolean guardedWorld = guarded.test(directory);
             boolean conflict = false;
-            List<SessionRecord> conflicts = new ArrayList<>();
+            List<SessionRecord> superseded = new ArrayList<>();
             for (var pending : sessions.pending()) {
                 if (!pending.revision().worldId().equals(setting.worldId())) continue;
-                if (pending.state() == SessionRecord.State.CONFLICT) { conflict = true; conflicts.add(pending); continue; }
-                if (guardedWorld) continue;
+                if (pending.state() == SessionRecord.State.CONFLICT) { conflict = true; superseded.add(pending); continue; }
+                if (guardedWorld) { superseded.add(pending); continue; }
                 if (pending.state() == SessionRecord.State.PUBLISHING && pending.revision().number() <= setting.revision()) {
                     sessions.retire(pending, replaced.resolve("published-" + pending.id()));
                     continue;
                 }
-                if (pending.state() != SessionRecord.State.READY && pending.state() != SessionRecord.State.PUBLISHING) continue;
+                if (pending.state() != SessionRecord.State.READY && pending.state() != SessionRecord.State.PUBLISHING) { superseded.add(pending); continue; }
                 var previous = setting;
                 try (var recovered = sessions.recover(pending, version, dataVersion, owner, lease)) {
                     recovered.publish(() -> preferences.published(previous, pending.revision().number(), recovered.fingerprint()));
                     setting = preferences.find(directory, endpoint, owner).orElseThrow();
                 } catch (RevisionRepository.ConflictException e) {
                     conflict = true;
-                    conflicts.add(pending.withState(SessionRecord.State.CONFLICT));
+                    superseded.add(pending.withState(SessionRecord.State.CONFLICT));
                 } catch (IOException e) { return Result.of(Kind.OFFLINE); }
             }
             try { latest = repository.latest(setting.worldId()); }
@@ -136,7 +136,7 @@ public final class SyncCoordinator {
                     return Result.of(Kind.DIVERGED);
                 }
                 if (action == Action.KEEP_BOTH) copyLocal(world);
-                try { downloadSwap(setting, world, latest, lease, conflicts); }
+                try { downloadSwap(setting, world, latest, lease, superseded); }
                 catch (CloudReadException e) { return Result.cloudFailed(e); }
                 setting = preferences.find(directory, endpoint, owner).orElseThrow();
             }
@@ -173,7 +173,7 @@ public final class SyncCoordinator {
     }
 
     private void downloadSwap(BackupPreferences.Setting setting, Path world, long latest, VaultStore.Lease lease,
-                              List<SessionRecord> conflicts) throws IOException {
+                              List<SessionRecord> superseded) throws IOException {
         Path staging = staging();
         Path extractedWorld = staging.resolve("world");
         try {
@@ -195,7 +195,7 @@ public final class SyncCoordinator {
             try {
                 move.move(extractedWorld, world);
                 installed = true;
-                for (var conflict : conflicts) {
+                for (var conflict : superseded) {
                     move.move(sessions.directory(conflict), replaced.resolve("conflict-" + conflict.id()));
                     preserved.add(conflict);
                 }
