@@ -63,7 +63,7 @@ public final class WorldArchive {
                 entries.put(name, entry(name, 2, size, digest));
             }
             out.writeByte(0);
-        }
+        } catch (UncheckedIOException e) { throw e.getCause(); }
         return fingerprint(entries);
     }
 
@@ -151,7 +151,7 @@ public final class WorldArchive {
                 }
                 if (entries.size() > maxEntries) throw new IOException("Too many archive entries");
             }
-        }
+        } catch (UncheckedIOException e) { throw e.getCause(); }
         return fingerprint(entries);
     }
 

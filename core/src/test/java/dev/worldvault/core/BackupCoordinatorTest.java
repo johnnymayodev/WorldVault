@@ -202,4 +202,18 @@ class BackupCoordinatorTest {
         assertEquals(pending, sessions.pending());
     }
 
+    @Test void failedCaptureLeavesNoStagingAndReportsAResumedWorldFirst() throws Exception {
+        preferences.toggle("World", "nas", owner, true);
+        Files.delete(world.resolve("level.dat"));
+        var failure = assertThrows(IOException.class, this::backup);
+        assertTrue(failure.getMessage().contains("level.dat"));
+        var resumed = new IOException("world resumed");
+        assertSame(resumed, assertThrows(IOException.class,
+                () -> backups.backup("World", world, "World", "1.20.1", 3465, () -> { throw resumed; })));
+        assertEquals(1, resumed.getSuppressed().length);
+        try (var left = Files.list(root.resolve("cache"))) { assertEquals(0, left.count()); }
+        Files.writeString(world.resolve("level.dat"), "back");
+        backup();
+    }
+
 }

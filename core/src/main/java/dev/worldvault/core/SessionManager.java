@@ -64,11 +64,27 @@ public final class SessionManager {
             try (OutputStream output = Files.newOutputStream(captured)) { archive.capture(source, active.record.revision(), output); }
             try (InputStream input = Files.newInputStream(captured)) { archive.extract(input, active.world()); }
             Files.delete(captured);
+        } catch (IOException | RuntimeException e) {
+            // A resumed world explains a torn capture better than the file error it caused.
             try { confirmation.confirm(); }
-            catch (IOException e) { active.close(); WorldArchive.deleteTree(directory(active.record)); throw e; }
+            catch (IOException reason) { reason.addSuppressed(e); throw discard(active, reason); }
+            throw discard(active, e instanceof IOException io ? io : new IOException("World could not be captured: " + e.getMessage(), e));
+        }
+        try { confirmation.confirm(); }
+        catch (IOException e) { throw discard(active, e); }
+        try {
             active.savedAndClosed();
             return active;
         } catch (IOException e) { active.close(); throw e; }
+    }
+
+    /** Removes a staging copy created by this capture; the source world is untouched. */
+    private IOException discard(Active active, IOException failure) {
+        try { active.close(); }
+        catch (IOException e) { failure.addSuppressed(e); }
+        try { WorldArchive.deleteTree(directory(active.record)); }
+        catch (IOException e) { failure.addSuppressed(e); }
+        return failure;
     }
 
     public Active recover(SessionRecord record, String minecraftVersion, int dataVersion, UUID owner) throws IOException {
