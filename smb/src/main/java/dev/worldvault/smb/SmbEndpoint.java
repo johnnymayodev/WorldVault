@@ -39,8 +39,8 @@ public record SmbEndpoint(String host, String share, String subfolder, String us
 
     public static SmbEndpoint load(Path file) throws IOException {
         Properties p = new Properties();
-        try (InputStream in = Files.newInputStream(file)) { p.load(in); }
-        try {
+        try (InputStream in = Files.newInputStream(file)) {
+            p.load(in);
             return new SmbEndpoint(p.getProperty("host"), p.getProperty("share"), p.getProperty("subfolder", ""),
                     p.getProperty("username"), p.getProperty("domain", ""), Boolean.parseBoolean(p.getProperty("encryptionRequired", "false")));
         } catch (IllegalArgumentException e) { throw new IOException("Invalid saved connection details", e); }

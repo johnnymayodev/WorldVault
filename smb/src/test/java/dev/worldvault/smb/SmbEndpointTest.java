@@ -26,4 +26,13 @@ class SmbEndpointTest {
         assertNotEquals(a.identity(), b.identity());
         assertNotEquals(a.identity(), c.identity());
     }
+
+    @Test void malformedEscapeIsAnInvalidFileRatherThanACrash() throws Exception {
+        Path config = root.resolve("endpoint.properties");
+        Files.writeString(config, "host=nas\nshare=worlds\nusername=CORP\\user\n");
+        assertThrows(java.io.IOException.class, () -> SmbEndpoint.load(config));
+        Path secret = root.resolve("connection.secret");
+        Files.writeString(secret, "identity=a\npassword=\\user\n");
+        assertNull(SavedPassword.load(secret, "a"));
+    }
 }

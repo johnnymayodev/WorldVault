@@ -117,4 +117,12 @@ class BackupPreferencesTest {
         assertThrows(java.io.IOException.class, () -> new BackupPreferences(file));
         assertEquals("format=99\n", Files.readString(file));
     }
+
+    @Test void malformedEscapeIsReportedAsInvalidPreferences() throws Exception {
+        java.nio.file.Path file = java.nio.file.Files.createTempFile("preferences", ".properties");
+        try {
+            java.nio.file.Files.writeString(file, "format=2\nworlds=\\user\n");
+            assertThrows(java.io.IOException.class, () -> new BackupPreferences(file));
+        } finally { java.nio.file.Files.delete(file); }
+    }
 }

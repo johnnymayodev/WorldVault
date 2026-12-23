@@ -28,7 +28,7 @@ public final class SavedPassword {
         if (!Files.exists(file)) return null;
         Properties p = new Properties();
         try (InputStream in = Files.newInputStream(file)) { p.load(in); }
-        catch (IOException e) { return null; }
+        catch (IOException | IllegalArgumentException e) { return null; }
         String encoded = p.getProperty("password");
         if (!identity.equals(p.getProperty("identity")) || encoded == null) return null;
         try { return new String(Base64.getDecoder().decode(encoded), StandardCharsets.UTF_8).toCharArray(); }
