@@ -430,10 +430,13 @@ public final class WorldVaultClient implements ClientModInitializer {
                     finishManagedSync(world);
                     client.setScreen(new MessageScreen(returned, "worldvault.in_use", Text.translatable("worldvault.sync_in_use", outcome.result().marker().name()), null));
                 }
-                case OFFLINE, MISSING_HISTORY -> {
+                case OFFLINE, BUSY, MISSING_HISTORY -> {
                     finishManagedSync(world);
-                    client.setScreen(new MessageScreen(returned, "worldvault.error", Text.translatable(outcome.result().kind() == SyncCoordinator.Kind.OFFLINE
-                            ? "worldvault.sync_offline" : "worldvault.missing_history_hint"), null));
+                    client.setScreen(new MessageScreen(returned, "worldvault.error", switch (outcome.result().kind()) {
+                        case OFFLINE -> Text.translatable("worldvault.sync_offline");
+                        case BUSY -> Text.translatable("worldvault.sync_busy");
+                        default -> Text.translatable("worldvault.missing_history_hint");
+                    }, null));
                 }
             }
         });
@@ -552,6 +555,7 @@ public final class WorldVaultClient implements ClientModInitializer {
                 case OFFLINE -> client.setScreen(new ConfirmScreen(yes -> { if (yes) play.run(); else cancel.run(); },
                         Text.translatable("worldvault.offline"), Text.translatable("worldvault.offline_hint"),
                         Text.translatable("worldvault.play_anyway"), Text.translatable("gui.cancel")));
+                case BUSY -> client.setScreen(CloudConflictScreen.busy(() -> prepareOpen(parent, directory, play, action), play, cancel));
                 case IN_USE -> client.setScreen(new ConfirmScreen(yes -> {
                     if (yes) prepareOpen(parent, directory, play, SyncCoordinator.Action.TAKE_OVER); else cancel.run();
                 }, Text.translatable("worldvault.in_use"), Text.translatable(result.marker().stale(java.time.Clock.systemUTC()) ? "worldvault.stale_hint" : "worldvault.in_use_hint",

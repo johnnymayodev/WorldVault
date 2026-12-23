@@ -7,7 +7,7 @@ import java.util.*;
 import java.util.function.Predicate;
 
 public final class SyncCoordinator {
-    public enum Kind { PLAY, OFFLINE, IN_USE, DIVERGED, MISSING_HISTORY }
+    public enum Kind { PLAY, OFFLINE, BUSY, IN_USE, DIVERGED, MISSING_HISTORY }
     public enum Action { CHECK, TAKE_OVER, KEEP_BOTH, USE_CLOUD, NEW_HISTORY }
     public record Result(Kind kind, CheckoutMarker marker) {
         public static Result of(Kind kind) { return new Result(kind, null); }
@@ -84,6 +84,7 @@ public final class SyncCoordinator {
         if (!opening) localCheck.check(directory);
         VaultStore.Lease lease;
         try { lease = repository.lock(setting.worldId()); }
+        catch (VaultStore.BusyException e) { return Result.of(Kind.BUSY); }
         catch (IOException e) { return Result.of(Kind.OFFLINE); }
         try (lease) {
             CheckoutMarker marker;

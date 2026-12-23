@@ -614,4 +614,13 @@ class SyncCoordinatorTest {
         assertEquals("local", Files.readString(sessions.world(pending.get(0)).resolve("level.dat")));
     }
 
+    @Test void worldLockedByAnotherTransferIsBusyRatherThanOffline() throws Exception {
+        cleanAtOne();
+        try (var lease = repository.lock(setting().worldId())) {
+            assertEquals(BUSY, sync().prepareOpen("World", world).kind());
+            assertEquals(BUSY, sync().syncOnly("World", world, CHECK).kind());
+        }
+        assertEquals(PLAY, sync().prepareOpen("World", world).kind());
+    }
+
 }

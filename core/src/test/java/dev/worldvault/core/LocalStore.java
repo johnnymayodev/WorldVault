@@ -48,8 +48,8 @@ final class LocalStore implements VaultStore {
         FileChannel channel = FileChannel.open(resolve(path), StandardOpenOption.CREATE, StandardOpenOption.WRITE);
         FileLock lock;
         try { lock = channel.tryLock(); }
-        catch (OverlappingFileLockException e) { channel.close(); throw new IOException("World is busy", e); }
-        if (lock == null) { channel.close(); throw new IOException("World is busy"); }
+        catch (OverlappingFileLockException e) { channel.close(); throw new BusyException(e); }
+        if (lock == null) { channel.close(); throw new BusyException(null); }
         return new Lease() {
             boolean lost;
             public void check() throws IOException {
