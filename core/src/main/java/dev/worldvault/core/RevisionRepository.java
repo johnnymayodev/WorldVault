@@ -172,10 +172,14 @@ public final class RevisionRepository {
     }
 
     public void publish(Path captured, Revision revision, long base, VaultStore.Lease lease) throws IOException {
+        publish(captured, revision, base, lease, LeaseHeartbeat.NONE);
+    }
+
+    public void publish(Path captured, Revision revision, long base, VaultStore.Lease lease, LeaseHeartbeat heartbeat) throws IOException {
         lease.check();
         long latest = latest(revision.worldId());
         String target = path(revision.worldId(), revision.number());
-        if (latest == revision.number() && equal(captured, target)) { lease.check(); return; }
+        if (latest == revision.number() && equal(captured, target, lease, heartbeat)) { lease.check(); return; }
         if (latest != base || revision.number() != base + 1) throw new ConflictException();
         String temporary = directory(revision.worldId()) + "/upload-" + UUID.randomUUID() + ".tmp";
         VaultStore.Upload upload = store.upload(temporary);
@@ -189,13 +193,14 @@ public final class RevisionRepository {
                     output.write(buffer, 0, count);
                     total += count;
                     progress.update("upload", total);
+                    heartbeat.beat(lease);
                 }
                 upload.flush();
                 if (upload.size() != Files.size(captured)) throw new IOException("Remote upload length mismatch");
             }
             lease.check();
             if (latest(revision.worldId()) != base) throw new ConflictException();
-            if (!equal(captured, temporary)) throw new IOException("Remote upload checksum mismatch");
+            if (!equal(captured, temporary, lease, heartbeat)) throw new IOException("Remote upload checksum mismatch");
             lease.check();
         } catch (IOException e) {
             deleteQuietly(temporary);
@@ -204,11 +209,11 @@ public final class RevisionRepository {
         try { store.rename(temporary, target); }
         catch (IOException uncertain) {
             lease.check();
-            try { if (!equal(captured, target)) throw uncertain; }
+            try { if (!equal(captured, target, lease, heartbeat)) throw uncertain; }
             catch (IOException check) { uncertain.addSuppressed(check == uncertain ? new IOException("Rename unconfirmed") : check); throw uncertain; }
         }
         lease.check();
-        if (!equal(captured, target)) throw new IOException("Published revision checksum mismatch");
+        if (!equal(captured, target, lease, heartbeat)) throw new IOException("Published revision checksum mismatch");
     }
 
     public void prune(UUID id, VaultStore.Lease lease) throws IOException {
@@ -237,17 +242,17 @@ public final class RevisionRepository {
         try { store.delete(path); } catch (IOException ignored) { }
     }
 
-    private boolean equal(Path local, String remote) throws IOException {
+    private boolean equal(Path local, String remote, VaultStore.Lease lease, LeaseHeartbeat heartbeat) throws IOException {
         try (InputStream a = Files.newInputStream(local); InputStream b = store.read(remote)) {
-            return MessageDigest.isEqual(hash(a), hash(b));
+            return MessageDigest.isEqual(hash(a, lease, heartbeat), hash(b, lease, heartbeat));
         }
     }
 
-    private static byte[] hash(InputStream source) throws IOException {
+    private static byte[] hash(InputStream source, VaultStore.Lease lease, LeaseHeartbeat heartbeat) throws IOException {
         MessageDigest hash = WorldArchive.sha256();
         byte[] bytes = new byte[65536];
         int count;
-        while ((count = source.read(bytes)) != -1) hash.update(bytes, 0, count);
+        while ((count = source.read(bytes)) != -1) { hash.update(bytes, 0, count); heartbeat.beat(lease); }
         return hash.digest();
     }
 

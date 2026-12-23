@@ -658,4 +658,28 @@ class SyncCoordinatorTest {
         assertEquals(4, repository.latest(setting().worldId()));
     }
 
+    @Test void keepAliveRefreshesOnlyOwnMarkerAfterTheInterval() throws Exception {
+        cleanAtOne(); sync().prepareOpen("World", world);
+        Instant start = clock.instant();
+        Instant[] now = {start};
+        clock = new Clock() {
+            public ZoneId getZone() { return ZoneOffset.UTC; }
+            public Clock withZone(ZoneId zone) { return this; }
+            public Instant instant() { return now[0]; }
+        };
+        var heartbeat = sync().keepAlive(setting());
+        try (var lease = repository.lock(setting().worldId())) {
+            now[0] = start.plusSeconds(60);
+            heartbeat.beat(lease);
+            assertEquals(start, repository.readCheckout(setting().worldId(), lease).heartbeat());
+            now[0] = start.plusSeconds(900);
+            heartbeat.beat(lease);
+            assertEquals(now[0], repository.readCheckout(setting().worldId(), lease).heartbeat());
+            var foreign = new CheckoutMarker(UUID.randomUUID(), "Other", start, start, 1);
+            repository.writeCheckout(setting().worldId(), foreign, lease);
+            now[0] = start.plusSeconds(1800);
+            heartbeat.beat(lease);
+            assertEquals(foreign, repository.readCheckout(setting().worldId(), lease));
+        }
+    }
 }

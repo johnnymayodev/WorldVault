@@ -232,4 +232,13 @@ class BackupCoordinatorTest {
         assertTrue(Files.exists(truncated.resolve("session.properties")));
     }
 
+    @Test void publicationBeatsWhileTheLeaseIsHeld() throws Exception {
+        preferences.toggle("World", "nas", owner, true);
+        int[] beats = {0};
+        backups.backup("World", world, "World", "1.20.1", 3465, () -> { }, lease -> {
+            assertDoesNotThrow(lease::check);
+            beats[0]++;
+        });
+        assertTrue(beats[0] > 2);
+    }
 }

@@ -196,12 +196,15 @@ public final class SessionManager {
 
         public void publish() throws IOException { publish(() -> { }); }
 
-        public void publish(PublicationConfirmation confirmation) throws IOException {
+        public void publish(PublicationConfirmation confirmation) throws IOException { publish(confirmation, LeaseHeartbeat.NONE); }
+
+        public void publish(PublicationConfirmation confirmation, LeaseHeartbeat heartbeat) throws IOException {
             ensureOpen();
             if (record.state() != SessionRecord.State.READY && record.state() != SessionRecord.State.PUBLISHING) {
                 throw new IOException("Reopen and cleanly save the recovered world before publishing");
             }
             lease.check();
+            heartbeat.beat(lease);
             Path captured = directory(record).resolve("revision.wva");
             if (record.state() != SessionRecord.State.PUBLISHING || !Files.isRegularFile(captured)) {
                 try (OutputStream output = Files.newOutputStream(captured)) { fingerprint = archive.capture(world(), record.revision(), output); }
@@ -209,7 +212,7 @@ public final class SessionManager {
             }
             record = record.withState(SessionRecord.State.PUBLISHING);
             record.save(directory(record));
-            try { repository.publish(captured, record.revision(), record.base(), lease); }
+            try { repository.publish(captured, record.revision(), record.base(), lease, heartbeat); }
             catch (RevisionRepository.ConflictException e) {
                 record = record.withState(SessionRecord.State.CONFLICT);
                 record.save(directory(record));

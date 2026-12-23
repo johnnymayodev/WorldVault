@@ -19,6 +19,7 @@ public final class SyncCoordinator {
     private static final class CloudReadException extends IOException {
         CloudReadException(IOException cause) { super(cause.getMessage(), cause); }
     }
+    private static final Duration REFRESH_INTERVAL = Duration.ofMinutes(2);
     @FunctionalInterface public interface Move { void move(Path source, Path target) throws IOException; }
     @FunctionalInterface public interface LocalCheck { void check(String directory) throws IOException; }
     private final BackupPreferences preferences;
@@ -161,6 +162,19 @@ public final class SyncCoordinator {
             if (release) repository.clearCheckout(setting.worldId(), lease);
             else checkout(setting, lease);
         }
+    }
+
+    /** Refreshes this device's marker under an already held lease. Failures never interrupt the publication. */
+    public LeaseHeartbeat keepAlive(BackupPreferences.Setting setting) {
+        Instant[] refreshed = {clock.instant()};
+        return lease -> {
+            if (clock.instant().isBefore(refreshed[0].plus(REFRESH_INTERVAL))) return;
+            refreshed[0] = clock.instant();
+            try {
+                var marker = repository.readCheckout(setting.worldId(), lease);
+                if (marker == null || device.id().equals(marker.device())) checkout(setting, lease);
+            } catch (IOException ignored) { }
+        };
     }
 
     private Path staging() throws IOException { return createStaging(cache, UUID.randomUUID()); }

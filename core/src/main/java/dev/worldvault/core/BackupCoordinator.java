@@ -26,6 +26,11 @@ public final class BackupCoordinator {
     }
 
     public void backup(String directory, Path source, String name, String version, int dataVersion, SessionManager.CaptureConfirmation captured) throws IOException {
+        backup(directory, source, name, version, dataVersion, captured, LeaseHeartbeat.NONE);
+    }
+
+    public void backup(String directory, Path source, String name, String version, int dataVersion, SessionManager.CaptureConfirmation captured,
+                       LeaseHeartbeat heartbeat) throws IOException {
         BackupPreferences.Setting setting = preferences.find(directory, endpoint, owner).orElse(null);
         if (setting == null || !setting.enabled()) return;
         List<SessionRecord> incomplete = new ArrayList<>();
@@ -41,14 +46,14 @@ public final class BackupCoordinator {
             }
             BackupPreferences.Setting previous = setting;
             try (var recovered = sessions.recover(pending, version, dataVersion, owner)) {
-                recovered.publish(() -> preferences.published(previous, pending.revision().number(), recovered.fingerprint()));
+                recovered.publish(() -> preferences.published(previous, pending.revision().number(), recovered.fingerprint()), heartbeat);
             }
             setting = preferences.find(directory, endpoint, owner).orElseThrow();
         }
         Revision target = new Revision(setting.worldId(), setting.revision() + 1, name, version, dataVersion, owner);
         BackupPreferences.Setting current = setting;
         try (var backup = sessions.backupWorld(source, target, captured)) {
-            backup.publish(() -> preferences.published(current, target.number(), backup.fingerprint()));
+            backup.publish(() -> preferences.published(current, target.number(), backup.fingerprint()), heartbeat);
         }
         for (SessionRecord record : incomplete) sessions.retire(record, replaced.resolve("incomplete-" + record.id()));
     }

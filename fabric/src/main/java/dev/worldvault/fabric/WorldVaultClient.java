@@ -722,8 +722,9 @@ public final class WorldVaultClient implements ClientModInitializer {
         if (name.isBlank() || version.isBlank() || !data.contains("DataVersion", 3)) throw new IOException("Invalid world save metadata");
         try (VaultStore store = openStore()) {
             var setting = preferences().find(directory, endpoint.identity(), owner()).orElseThrow();
-            syncCoordinator(store).heartbeat(setting, false);
-            coordinator(store).backup(directory, source, name, version, data.getInt("DataVersion"), captured);
+            SyncCoordinator sync = syncCoordinator(store);
+            sync.heartbeat(setting, false);
+            coordinator(store).backup(directory, source, name, version, data.getInt("DataVersion"), captured, sync.keepAlive(setting));
             syncCoordinator(store).heartbeat(preferences().find(directory, endpoint.identity(), owner()).orElseThrow(), release);
             manualBackups.computeIfPresent(setting.worldId(), (id, status) -> status.kind() == BackupStatus.Kind.BACKUP_FAILED ? null : status);
         }
