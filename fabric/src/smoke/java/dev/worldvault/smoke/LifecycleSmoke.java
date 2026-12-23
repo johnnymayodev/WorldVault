@@ -120,6 +120,9 @@ public final class LifecycleSmoke implements ClientModInitializer {
             } else if (phase == 50 && client.currentScreen instanceof SelectWorldScreen screen) {
                 phase = 51;
                 findButton(screen, "selectWorld.create").onPress();
+            } else if (phase == 50 && client.currentScreen instanceof CreateWorldScreen) {
+                // Vanilla skips Select World when there are no saves yet.
+                phase = 51;
             } else if (phase == 51 && client.currentScreen instanceof CreateWorldScreen screen) {
                 require(!((CloudSaveChoice) screen).worldvault$cloudSave(), "Cloud Save must default off");
                 var cloud = cloudSaveButton(screen);
