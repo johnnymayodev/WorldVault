@@ -103,6 +103,25 @@ class RevisionRepositoryTest {
         assertTrue(store.list("WorldVault/" + id).contains("00000000000000000001.wva"));
     }
 
+    @Test void checkoutRenameIsRetriedAndLeftoversAreSwept() throws IOException {
+        UUID id = UUID.randomUUID();
+        var first = new CheckoutMarker(UUID.randomUUID(), "Device", Instant.EPOCH, Instant.EPOCH, 0);
+        var second = new CheckoutMarker(first.device(), "Device", Instant.EPOCH, Instant.EPOCH.plusSeconds(60), 0);
+        try (var lease = repository.lock(id)) {
+            Files.writeString(root.resolve("nas/WorldVault/" + id + "/checkout-" + UUID.randomUUID() + ".tmp"), "stray");
+            repository.writeCheckout(id, first, lease);
+            store.failRenames = 1;
+            repository.writeCheckout(id, second, lease);
+            assertEquals(second, repository.readCheckout(id, lease));
+            store.uncertainRename = true;
+            repository.writeCheckout(id, first, lease);
+            assertEquals(first, repository.readCheckout(id, lease));
+            store.failRenames = 2;
+            assertThrows(IOException.class, () -> repository.writeCheckout(id, second, lease));
+        }
+        assertNoTemporaryFiles(id, "checkout-");
+    }
+
     private Path capture(Revision revision) throws IOException {
         Path world = Files.createDirectories(root.resolve("world-" + revision.number()));
         Files.writeString(world.resolve("level.dat"), "content " + revision.number());

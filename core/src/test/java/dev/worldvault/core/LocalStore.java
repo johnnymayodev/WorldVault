@@ -12,6 +12,7 @@ final class LocalStore implements VaultStore {
     boolean failDelete;
     boolean loseLease;
     boolean uncertainRename;
+    int failRenames;
 
     LocalStore(Path root) throws IOException { this.root = root; Files.createDirectories(root); }
     private Path resolve(String path) { return root.resolve(VaultStore.path(path)); }
@@ -34,6 +35,7 @@ final class LocalStore implements VaultStore {
         };
     }
     @Override public void rename(String source, String target) throws IOException {
+        if (failRenames > 0) { failRenames--; throw new IOException("Rename failed"); }
         Files.move(resolve(source), resolve(target));
         if (uncertainRename) throw new IOException("Connection lost after rename");
     }

@@ -52,13 +52,31 @@ public final class RevisionRepository {
         try {
             try (upload) { p.store(upload.stream(), null); upload.flush(); }
             lease.check();
-            clearCheckout(id, lease);
+            // The exclusive lease means no other writer owns a checkout temporary file.
+            for (String name : store.list(directory(id))) {
+                String path = directory(id) + "/" + name;
+                if (name.equals("checkout.properties")) store.delete(path);
+                else if (name.matches("checkout-[0-9a-f-]{36}\\.tmp") && !path.equals(temporary)) deleteQuietly(path);
+            }
+            installCheckout(id, temporary, lease);
         } catch (IOException e) {
             deleteQuietly(temporary);
             throw e;
         }
-        store.rename(temporary, directory(id) + "/checkout.properties");
         lease.check();
+    }
+
+    /** The old marker is already gone, so a failed rename is checked and retried before giving up. */
+    private void installCheckout(UUID id, String temporary, VaultStore.Lease lease) throws IOException {
+        String target = directory(id) + "/checkout.properties";
+        try { store.rename(temporary, target); }
+        catch (IOException first) {
+            try {
+                lease.check();
+                if (store.list(directory(id)).contains("checkout.properties")) return;
+                store.rename(temporary, target);
+            } catch (IOException second) { second.addSuppressed(first); throw second; }
+        }
     }
 
     public void clearCheckout(UUID id, VaultStore.Lease lease) throws IOException {
