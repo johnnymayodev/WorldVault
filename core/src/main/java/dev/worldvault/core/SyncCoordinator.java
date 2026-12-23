@@ -7,10 +7,17 @@ import java.util.*;
 import java.util.function.Predicate;
 
 public final class SyncCoordinator {
-    public enum Kind { PLAY, OFFLINE, BUSY, IN_USE, DIVERGED, MISSING_HISTORY }
+    public enum Kind { PLAY, OFFLINE, BUSY, CLOUD_FAILED, IN_USE, DIVERGED, MISSING_HISTORY }
     public enum Action { CHECK, TAKE_OVER, KEEP_BOTH, USE_CLOUD, NEW_HISTORY }
-    public record Result(Kind kind, CheckoutMarker marker) {
-        public static Result of(Kind kind) { return new Result(kind, null); }
+    public record Result(Kind kind, CheckoutMarker marker, String detail) {
+        public static Result of(Kind kind) { return new Result(kind, null, ""); }
+        private static Result cloudFailed(IOException e) {
+            return new Result(Kind.CLOUD_FAILED, null, e.getMessage() == null ? "" : e.getMessage());
+        }
+    }
+    /** The cloud copy could not be fetched. Nothing local has been moved yet. */
+    private static final class CloudReadException extends IOException {
+        CloudReadException(IOException cause) { super(cause.getMessage(), cause); }
     }
     @FunctionalInterface public interface Move { void move(Path source, Path target) throws IOException; }
     @FunctionalInterface public interface LocalCheck { void check(String directory) throws IOException; }
@@ -92,9 +99,12 @@ public final class SyncCoordinator {
             try { marker = repository.readCheckout(setting.worldId(), lease); }
             catch (IOException e) { return Result.of(Kind.OFFLINE); }
             if (marker != null && !device.id().equals(marker.device()) && (opening ? action != Action.TAKE_OVER : !marker.stale(clock))) {
-                return new Result(Kind.IN_USE, marker);
+                return new Result(Kind.IN_USE, marker, "");
             }
-            if (action == Action.TAKE_OVER) checkout(setting, lease);
+            if (action == Action.TAKE_OVER) {
+                try { checkout(setting, lease); }
+                catch (IOException e) { return Result.cloudFailed(e); }
+            }
             boolean guardedWorld = guarded.test(directory);
             boolean conflict = false;
             List<SessionRecord> conflicts = new ArrayList<>();
@@ -126,10 +136,14 @@ public final class SyncCoordinator {
                     return Result.of(Kind.DIVERGED);
                 }
                 if (action == Action.KEEP_BOTH) copyLocal(world);
-                downloadSwap(setting, world, latest, lease, conflicts);
+                try { downloadSwap(setting, world, latest, lease, conflicts); }
+                catch (CloudReadException e) { return Result.cloudFailed(e); }
                 setting = preferences.find(directory, endpoint, owner).orElseThrow();
             }
-            if (opening) checkout(setting, lease);
+            if (opening) {
+                try { checkout(setting, lease); }
+                catch (IOException e) { return Result.cloudFailed(e); }
+            }
             return Result.of(Kind.PLAY);
         }
     }
@@ -163,10 +177,15 @@ public final class SyncCoordinator {
         Path staging = staging();
         Path extractedWorld = staging.resolve("world");
         try {
-            Revision expected = repository.inspect(setting.worldId(), latest);
+            Revision expected;
+            try { expected = repository.inspect(setting.worldId(), latest); }
+            catch (IOException e) { throw new CloudReadException(e); }
             SessionManager.compatible(expected, version, dataVersion, owner);
-            var extracted = repository.downloadWorld(setting.worldId(), latest, extractedWorld, lease);
-            if (!expected.equals(extracted.revision())) throw new IOException("World metadata changed during download");
+            WorldArchive.Extracted extracted;
+            try {
+                extracted = repository.downloadWorld(setting.worldId(), latest, extractedWorld, lease);
+                if (!expected.equals(extracted.revision())) throw new IOException("World metadata changed during download");
+            } catch (IOException e) { throw new CloudReadException(e); }
             localCheck.check(setting.directory());
             Files.createDirectories(replaced);
             Path original = replaced.resolve(setting.directory() + "-" + clock.millis() + "-" + UUID.randomUUID());

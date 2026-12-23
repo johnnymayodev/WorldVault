@@ -12,6 +12,7 @@ final class LocalStore implements VaultStore {
     boolean failDelete;
     boolean loseLease;
     boolean uncertainRename;
+    boolean failRead;
     int failRenames;
 
     LocalStore(Path root) throws IOException { this.root = root; Files.createDirectories(root); }
@@ -21,7 +22,10 @@ final class LocalStore implements VaultStore {
         try (var paths = Files.list(resolve(directory))) { return paths.map(p -> p.getFileName().toString()).toList(); }
     }
     @Override public void mkdirs(String directory) throws IOException { Files.createDirectories(resolve(directory)); }
-    @Override public InputStream read(String path) throws IOException { return Files.newInputStream(resolve(path)); }
+    @Override public InputStream read(String path) throws IOException {
+        if (failRead && path.endsWith(".wva")) throw new IOException("NAS read failed");
+        return Files.newInputStream(resolve(path));
+    }
     @Override public Upload upload(String path) throws IOException {
         FileChannel channel = FileChannel.open(resolve(path), StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE);
         return new Upload() {

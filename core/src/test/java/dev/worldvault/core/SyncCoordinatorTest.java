@@ -298,8 +298,12 @@ class SyncCoordinatorTest {
         cleanAtOne(); publish(2, "cloud");
         Path remote = root.resolve("nas/WorldVault/" + setting().worldId() + "/00000000000000000002.wva");
         byte[] bytes = Files.readAllBytes(remote); bytes[bytes.length - 8] ^= 1; Files.write(remote, bytes);
-        assertThrows(IOException.class, () -> sync().prepareOpen("World", world));
+        var result = sync().prepareOpen("World", world);
+        assertEquals(CLOUD_FAILED, result.kind());
+        assertFalse(result.detail().isEmpty());
         assertEquals("local", Files.readString(world.resolve("level.dat")));
+        assertEquals(1, setting().revision());
+        assertNoStaging();
     }
     @Test void failedSecondMoveRollsBackOriginal() throws Exception {
         cleanAtOne(); publish(2, "cloud");
@@ -621,6 +625,23 @@ class SyncCoordinatorTest {
             assertEquals(BUSY, sync().syncOnly("World", world, CHECK).kind());
         }
         assertEquals(PLAY, sync().prepareOpen("World", world).kind());
+    }
+
+    @Test void failedCheckoutWriteStillOffersTheLocalCopy() throws Exception {
+        cleanAtOne();
+        store.failUpload = true;
+        assertEquals(CLOUD_FAILED, sync().prepareOpen("World", world).kind());
+        assertEquals(CLOUD_FAILED, sync().prepareOpen("World", world, TAKE_OVER).kind());
+        assertEquals("local", Files.readString(world.resolve("level.dat")));
+    }
+
+    @Test void failedCloudReadStillOffersTheLocalCopy() throws Exception {
+        cleanAtOne(); publish(2, "cloud");
+        store.failRead = true;
+        assertEquals(CLOUD_FAILED, sync().prepareOpen("World", world).kind());
+        assertEquals("local", Files.readString(world.resolve("level.dat")));
+        assertEquals(1, setting().revision());
+        assertNoStaging();
     }
 
 }
