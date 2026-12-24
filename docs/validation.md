@@ -6,7 +6,7 @@ The current scope is ordinary local singleplayer worlds with opt-in cloud saves,
 | --- | --- |
 | Fabric 1.20.1, Java 17, macOS ARM64 | Build and native settings/cloud-sync smoke test passed |
 | Shared core / SMB configuration, Java 17, macOS ARM64 | Unit tests passed |
-| Other operating systems and Java 21/25 | CI configured; not run here |
+| Shared core / SMB configuration, Linux on Java 17/21/25 and Windows on Java 17 | Unit tests run in CI; the native smoke test does not |
 | Actual NAS behavior | User will test later |
 | Forge / Quilt / NeoForge / other game versions | Deferred |
 
