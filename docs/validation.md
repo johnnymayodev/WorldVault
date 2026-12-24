@@ -1,6 +1,6 @@
 # Validation and test status
 
-The current scope is ordinary local singleplayer worlds with opt-in cloud saves, controlled through Minecraft Options. Enabled worlds sync before opening; Manage Worlds includes Cloud Worlds downloads for another device. Other loaders and game versions remain deferred. No production NAS has been accessed and no release has been published.
+The current scope is ordinary local singleplayer worlds with opt-in cloud saves, controlled through Minecraft Options. Enabled worlds sync before opening; Manage Worlds includes Cloud Worlds downloads for another device. Other loaders and game versions remain deferred. No production NAS has been accessed and versions 0.1.0 and 0.1.1 are published as alpha builds.
 
 | Target | Status |
 | --- | --- |

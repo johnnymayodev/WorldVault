@@ -3,8 +3,7 @@
 Back up selected singleplayer worlds to your own SMB share, then pick them up from another device.
 
 [![Fabric API](https://cdn.jsdelivr.net/npm/@intergrav/devins-badges@3/assets/cozy/requires/fabric-api_vector.svg)](https://modrinth.com/mod/fabric-api)
-[![Modrinth](https://cdn.jsdelivr.net/npm/@intergrav/devins-badges@3/assets/cozy/available/modrinth_vector.svg)](https://modrinth.com/project/worldvault-nas-sync)
-[![GitHub](https://cdn.jsdelivr.net/npm/@intergrav/devins-badges@3/assets/cozy/available/github_vector.svg)](https://github.com/johnnymayodev/WorldVault)
+[![Modrinth](https://cdn.jsdelivr.net/npm/@intergrav/devins-badges@3/assets/cozy/available/modrinth_vector.svg)](https://modrinth.com/mod/worldvault-nas-sync)
 
 ## What it does
 
@@ -27,8 +26,10 @@ Syncing and recovery details are in [docs/architecture.md](docs/architecture.md)
 
 ## Installation
 
-1. Download the latest version from [Modrinth](https://modrinth.com/project/worldvault-nas-sync).
-2. Put the JAR in your Minecraft `mods/` folder.
+1. Download the mod JAR:
+   - [WorldVault 0.1.1 from GitHub](https://github.com/johnnymayodev/WorldVault/releases/download/v0.1.1/worldvault-fabric-1.20.1-0.1.1.jar) (latest)
+   - [All versions on Modrinth](https://modrinth.com/mod/worldvault-nas-sync/versions)
+2. Put the JAR in your Minecraft `mods/` folder. If you are updating, delete the old WorldVault JAR.
 3. Launch the game with a Fabric 1.20.1 profile.
 
 ## Getting started
