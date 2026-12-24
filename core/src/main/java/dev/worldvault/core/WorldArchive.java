@@ -2,18 +2,23 @@ package dev.worldvault.core;
 
 import java.io.*;
 import java.nio.file.*;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.security.*;
 import java.util.*;
+import java.util.concurrent.*;
 import java.util.zip.*;
 
 public final class WorldArchive {
     private static final int MAGIC = 0x57564131;
+    static final long MAX_BYTES = 1L << 40;
+    static final int MAX_ENTRIES = 1_000_000;
+    private static final int HASH_THREADS = 4;
     private final long maxBytes;
     private final TransferProgress progress;
     private final int maxEntries;
 
     public WorldArchive() { this(TransferProgress.NONE); }
-    public WorldArchive(TransferProgress progress) { this(1L << 40, 1_000_000, progress); }
+    public WorldArchive(TransferProgress progress) { this(MAX_BYTES, MAX_ENTRIES, progress); }
 
     public WorldArchive(long maxBytes, int maxEntries) { this(maxBytes, maxEntries, TransferProgress.NONE); }
 
@@ -67,8 +72,9 @@ public final class WorldArchive {
         return fingerprint(entries);
     }
 
+    /** Reads the revision header of either format. */
     public Revision inspect(InputStream source) throws IOException {
-        try (DataInputStream in = open(source)) { return readRevision(in); }
+        try (DataInputStream in = open(source, MAGIC, WorldManifest.MAGIC)) { return readRevision(in); }
     }
 
     public record Extracted(Revision revision, String fingerprint) { }
@@ -76,7 +82,7 @@ public final class WorldArchive {
     public Extracted extract(InputStream source, Path destination) throws IOException {
         Files.createDirectory(destination);
         boolean complete = false;
-        try (DataInputStream in = open(source)) {
+        try (DataInputStream in = open(source, MAGIC)) {
             Revision revision = readRevision(in);
             Map<String, byte[]> entries = new TreeMap<>();
             Set<String> names = new HashSet<>();
@@ -123,39 +129,73 @@ public final class WorldArchive {
     }
 
     public String fingerprint(Path world) throws IOException {
+        return WorldManifest.fingerprint(scan(world));
+    }
+
+    /** Lists a world's directories and hashed files, sorted by path. No file is still open when this returns or fails. */
+    public List<WorldManifest.Entry> scan(Path world) throws IOException {
         if (Files.isSymbolicLink(world) || !Files.isRegularFile(world.resolve("level.dat"), LinkOption.NOFOLLOW_LINKS)) {
             throw new IOException("World must contain a regular level.dat");
         }
-        Map<String, byte[]> entries = new TreeMap<>();
+        List<WorldManifest.Entry> entries = new ArrayList<>();
+        List<Callable<WorldManifest.Entry>> files = new ArrayList<>();
         long total = 0;
         try (var paths = Files.walk(world)) {
             for (Path file : paths.filter(p -> !p.equals(world)).toList()) {
                 String name = world.relativize(file).toString().replace(File.separatorChar, '/');
                 if (name.equals("session.lock")) continue;
+                if (entries.size() + files.size() == maxEntries) throw new IOException("Too many archive entries");
                 VaultStore.path(name);
-                if (Files.isSymbolicLink(file)) throw new IOException("World contains a symbolic link");
-                if (Files.isDirectory(file, LinkOption.NOFOLLOW_LINKS)) {
-                    entries.put(name, entry(name, 1, 0, new byte[0]));
-                } else {
-                    if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)) throw new IOException("World contains a non-regular file");
-                    long size = Files.size(file);
-                    if (size > maxBytes - total) throw new IOException("World exceeds archive size limit");
-                    total += size;
-                    progress.update("hash", total);
-                    MessageDigest hash = sha256();
-                    try (InputStream in = Files.newInputStream(file, LinkOption.NOFOLLOW_LINKS)) {
-                        copy(in, OutputStream.nullOutputStream(), size, hash);
-                        if (in.read() != -1) throw new IOException("World changed during fingerprint");
-                    }
-                    entries.put(name, entry(name, 2, size, hash.digest()));
-                }
-                if (entries.size() > maxEntries) throw new IOException("Too many archive entries");
+                var attributes = Files.readAttributes(file, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+                if (attributes.isSymbolicLink()) throw new IOException("World contains a symbolic link");
+                if (attributes.isDirectory()) { entries.add(WorldManifest.Entry.ofDirectory(name)); continue; }
+                if (!attributes.isRegularFile()) throw new IOException("World contains a non-regular file");
+                long size = attributes.size();
+                if (size > maxBytes - total) throw new IOException("World exceeds archive size limit");
+                total += size;
+                files.add(() -> hash(file, name, size));
             }
         } catch (UncheckedIOException e) { throw e.getCause(); }
-        return fingerprint(entries);
+        hashAll(files, entries);
+        entries.sort(Comparator.comparing(WorldManifest.Entry::path));
+        return List.copyOf(entries);
     }
 
-    private static byte[] entry(String name, int type, long size, byte[] digest) throws IOException {
+    /** Only reading and hashing leave the calling thread; progress is still reported from it. */
+    private void hashAll(List<Callable<WorldManifest.Entry>> files, List<WorldManifest.Entry> entries) throws IOException {
+        if (files.isEmpty()) return;
+        int threads = Math.min(files.size(), Math.min(HASH_THREADS, Runtime.getRuntime().availableProcessors()));
+        ExecutorService pool = Executors.newFixedThreadPool(threads, r -> {
+            Thread thread = new Thread(r, "WorldVault hashing"); thread.setDaemon(true); return thread;
+        });
+        try {
+            var finished = new ExecutorCompletionService<WorldManifest.Entry>(pool);
+            files.forEach(finished::submit);
+            long total = 0;
+            for (int i = 0; i < files.size(); i++) {
+                WorldManifest.Entry entry = finished.take().get();
+                entries.add(entry);
+                total += entry.size();
+                progress.update("hash", total);
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IOException("Interrupted while reading the world", e);
+        } catch (ExecutionException e) {
+            throw Waits.failure(e);
+        } finally { Waits.stop(pool); }
+    }
+
+    static WorldManifest.Entry hash(Path file, String name, long size) throws IOException {
+        MessageDigest hash = sha256();
+        try (InputStream in = Files.newInputStream(file, LinkOption.NOFOLLOW_LINKS)) {
+            copy(in, OutputStream.nullOutputStream(), size, hash);
+            if (in.read() != -1) throw new IOException("World changed during fingerprint");
+        }
+        return WorldManifest.Entry.ofFile(name, size, hash.digest());
+    }
+
+    static byte[] entry(String name, int type, long size, byte[] digest) throws IOException {
         ByteArrayOutputStream bytes = new ByteArrayOutputStream();
         try (DataOutputStream out = new DataOutputStream(bytes)) {
             out.writeUTF(name);
@@ -172,15 +212,16 @@ public final class WorldArchive {
         return HexFormat.of().formatHex(hash.digest());
     }
 
-    private static DataInputStream open(InputStream source) throws IOException {
+    static DataInputStream open(InputStream source, int... formats) throws IOException {
         DataInputStream in = new DataInputStream(new GZIPInputStream(source));
         try {
-            if (in.readInt() != MAGIC) throw new IOException("Unsupported WorldVault archive format");
-            return in;
+            int magic = in.readInt();
+            for (int format : formats) if (magic == format) return in;
+            throw new IOException("Unsupported WorldVault archive format");
         } catch (IOException e) { in.close(); throw e; }
     }
 
-    private static void writeRevision(DataOutputStream out, Revision revision) throws IOException {
+    static void writeRevision(DataOutputStream out, Revision revision) throws IOException {
         out.writeUTF(revision.worldId().toString());
         out.writeLong(revision.number());
         out.writeUTF(revision.name());
@@ -189,7 +230,7 @@ public final class WorldArchive {
         out.writeUTF(revision.owner().toString());
     }
 
-    private static Revision readRevision(DataInputStream in) throws IOException {
+    static Revision readRevision(DataInputStream in) throws IOException {
         try {
             return new Revision(UUID.fromString(in.readUTF()), in.readLong(), in.readUTF(), in.readUTF(),
                     in.readInt(), UUID.fromString(in.readUTF()));

@@ -58,6 +58,86 @@ class WorldArchiveTest {
         assertNotEquals(fingerprint, archive.fingerprint(source));
     }
 
+    /** Values recorded from the 0.1.1 release. If these change, updated devices see false conflicts. */
+    @Test void fingerprintsMatchVersion011() throws IOException {
+        Path world = fixture();
+        assertEquals("9f181ad66575a509e81a9aa78e8134240bdf117b5fbb28fc350f360b32f4547c", archive.fingerprint(world));
+        // "-" and "." sort before "/", upper case before lower case, and only the root lock is skipped.
+        Files.createDirectory(world.resolve("region-old"));
+        Files.createDirectory(world.resolve("region"));
+        Files.createFile(world.resolve("region/r.0.0.mca"));
+        Files.writeString(world.resolve("region.txt"), "x");
+        Files.writeString(world.resolve("region/session.lock"), "nested");
+        Files.writeString(world.resolve("Zed"), "z");
+        String expected = "46ca2d5cc19077b700d1c7b8e4fa13e2dddeddf17260c874e210e523d31265c0";
+        assertEquals(expected, archive.fingerprint(world));
+        assertEquals(expected, archive.capture(world, revision, OutputStream.nullOutputStream()));
+    }
+
+    @Test void scanReportsProgressFromTheCallingThread() throws IOException {
+        Path world = fixture();
+        for (int i = 0; i < 50; i++) Files.write(world.resolve("file-" + i), new byte[i * 1000]);
+        List<Long> totals = new ArrayList<>();
+        Set<Thread> threads = new HashSet<>();
+        var entries = new WorldArchive((phase, bytes) -> {
+            assertEquals("hash", phase);
+            totals.add(bytes);
+            threads.add(Thread.currentThread());
+        }).scan(world);
+        var files = entries.stream().filter(e -> !e.directory()).toList();
+        assertEquals(files.size(), totals.size());
+        assertEquals(totals.stream().sorted().toList(), totals);
+        assertEquals(files.stream().mapToLong(WorldManifest.Entry::size).sum(), totals.get(totals.size() - 1));
+        assertEquals(Set.of(Thread.currentThread()), threads);
+    }
+
+    @Test void scanEnforcesLimitsAndRejectsNestedLinks() throws IOException {
+        Path world = fixture();
+        var entries = archive.scan(world);
+        long size = entries.stream().mapToLong(WorldManifest.Entry::size).sum();
+        assertEquals(entries, new WorldArchive(size, entries.size()).scan(world));
+        assertThrows(IOException.class, () -> new WorldArchive(size - 1, entries.size()).scan(world));
+        assertThrows(IOException.class, () -> new WorldArchive(size, entries.size() - 1).scan(world));
+        Files.createSymbolicLink(world.resolve("playerdata/linked"), world.resolve("datapacks"));
+        assertThrows(IOException.class, () -> archive.scan(world));
+    }
+
+    @Test void hashingRejectsAFileThatChangedSize() throws IOException {
+        Path file = Files.writeString(root.resolve("file"), "12345");
+        assertEquals(5, WorldArchive.hash(file, "file", 5).size());
+        assertEquals("World changed during fingerprint", assertThrows(IOException.class, () -> WorldArchive.hash(file, "file", 4)).getMessage());
+        assertThrows(EOFException.class, () -> WorldArchive.hash(file, "file", 6));
+    }
+
+    @Test void failedScanReportsTheCauseAndLeavesNoFileOpen() throws IOException {
+        Path world = fixture();
+        for (int i = 0; i < 20; i++) Files.write(world.resolve("file-" + i), new byte[1 << 20]);
+        var stopped = new IllegalStateException("stopped");
+        assertSame(stopped, assertThrows(IllegalStateException.class,
+                () -> new WorldArchive((phase, bytes) -> { throw stopped; }).scan(world)));
+        assertNoHashing();
+        Path unreadable = world.resolve("file-3");
+        Assumptions.assumeTrue(unreadable.toFile().setReadable(false) && !Files.isReadable(unreadable));
+        assertThrows(AccessDeniedException.class, () -> archive.scan(world));
+        assertNoHashing();
+    }
+
+    @Test void interruptedScanStopsAndKeepsTheFlag() throws IOException {
+        Path world = fixture();
+        Thread.currentThread().interrupt();
+        try { assertThrows(IOException.class, () -> archive.scan(world)); }
+        finally { assertTrue(Thread.interrupted()); }
+        assertNoHashing();
+    }
+
+    /** A finished pool thread may linger briefly, so look for one still running archive code. */
+    static void assertNoHashing() {
+        for (var thread : Thread.getAllStackTraces().entrySet()) {
+            if (!thread.getKey().getName().equals("WorldVault hashing")) continue;
+            for (var frame : thread.getValue()) assertNotEquals(WorldArchive.class.getName(), frame.getClassName());
+        }
+    }
+
     @Test void captureRejectsLinks() throws IOException {
         Path world = fixture();
         Files.createSymbolicLink(world.resolve("linked"), world.resolve("level.dat"));
