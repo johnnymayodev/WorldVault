@@ -81,7 +81,7 @@ tasks.register('verifyReleaseJar') {
             def mixins = new groovy.json.JsonSlurper().parse(jar.getInputStream(jar.getEntry('worldvault.mixins.json')))
             if (!jar.getEntry(mixins.refmap)) throw new GradleException('Mixin refmap is missing')
             def bundled = metadata.jars.collect { it.file }
-            ['core-0.1.0.jar', 'smb-0.1.0.jar', 'smbj-0.15.0.jar', 'asn-one-0.6.0.jar',
+            ["core-${project.version}.jar", "smb-${project.version}.jar", 'smbj-0.15.0.jar', 'asn-one-0.6.0.jar',
              'bcprov-jdk18on-1.85.2.jar', 'mbassador-1.3.2.jar'].each { name ->
                 if (!bundled.contains('META-INF/jars/' + name) || !jar.getEntry('META-INF/jars/' + name)) {
                     throw new GradleException('Missing packaged runtime dependency: ' + name)
