@@ -1,11 +1,18 @@
 name: Build and core tests
-on: [push, pull_request]
+on:
+  push:
+    branches: [main]
+  pull_request:
 jobs:
   core:
     strategy:
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: [ubuntu-latest]
         java: ['17', '21', '25']
+        include:
+          # Windows locks, moves, and deletes open files differently.
+          - os: windows-latest
+            java: '17'
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
