@@ -17,7 +17,6 @@ import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.integrated.IntegratedServer;
 import net.minecraft.text.Text;
 import net.minecraft.util.WorldSavePath;
-import net.minecraft.world.level.storage.LevelStorage;
 import java.io.*;
 import java.nio.file.*;
 import java.util.*;
@@ -339,8 +338,8 @@ public final class WorldVaultClient implements ClientModInitializer {
                     BackupStatus.Result result;
                     if (open != null) result = BackupStatus.evaluate(setting, pending, repository, () -> null, true);
                     else {
-                        try (var local = MinecraftClient.getInstance().getLevelStorage().createSession(world.directory())) {
-                            result = BackupStatus.evaluate(setting, pending, repository, () -> archive.fingerprint(local.getDirectory(WorldSavePath.ROOT)), false);
+                        try (var local = WorldLocks.open(world.directory())) {
+                            result = BackupStatus.evaluate(setting, pending, repository, () -> archive.fingerprint(local.world()), false);
                         } catch (Exception e) { result = new BackupStatus.Result(BackupStatus.Kind.UNKNOWN, e.getMessage() == null ? "" : e.getMessage()); }
                     }
                     results.put(setting.worldId(), result);
@@ -380,9 +379,9 @@ public final class WorldVaultClient implements ClientModInitializer {
                 manualBackups.put(expected.worldId(), new BackupStatus.Result(BackupStatus.Kind.BACKING_UP));
                 if (open == null) {
                     if (saveGuard().guarded(world.directory())) throw new IOException("World closure was not confirmed. Reopen and cleanly save the local world before backing up.");
-                    try (var local = MinecraftClient.getInstance().getLevelStorage().createSession(world.directory())) {
+                    try (var local = WorldLocks.open(world.directory())) {
                         if (!matches(expected)) throw new IOException("Backup preference changed");
-                        upload(world.directory(), local.getDirectory(WorldSavePath.ROOT), local::close, true);
+                        upload(world.directory(), local.world(), local::close, true);
                     }
                 } else {
                     var server = open.getKey();
@@ -561,7 +560,7 @@ public final class WorldVaultClient implements ClientModInitializer {
                 net.minecraft.SharedConstants.getGameVersion().getSaveVersion().getId(),
                 DeviceIdentity.load(FabricLoader.getInstance().getGameDir().resolve("worldvault/device.id")), java.time.Clock.systemUTC(),
                 cache(), FabricLoader.getInstance().getGameDir().resolve("worldvault/replaced"), directory -> {
-                    try (var local = MinecraftClient.getInstance().getLevelStorage().createSession(directory)) { }
+                    try (var local = WorldLocks.open(directory)) { }
                     catch (net.minecraft.util.path.SymlinkValidationException e) { throw new IOException("World contains an unsafe symbolic link", e); }
                 }, directory -> saveGuard().guarded(directory));
     }
@@ -667,8 +666,8 @@ public final class WorldVaultClient implements ClientModInitializer {
                 server.getThread().join();
                 if (!state.closed) state.guard.record(state.world);
                 if (!state.closed || !state.cleanFinish) throw new IOException("World closure was not confirmed. Reopen and cleanly save the local world before backing up.");
-                try (LevelStorage.Session local = MinecraftClient.getInstance().getLevelStorage().createSession(directory)) {
-                    upload(directory, local.getDirectory(WorldSavePath.ROOT), local::close, true);
+                try (var local = WorldLocks.open(directory)) {
+                    upload(directory, local.world(), local::close, true);
                 }
             } catch (Exception e) { backupFailed(directory, e); }
             finally { saving.remove(server); backupCompleted(setting); }

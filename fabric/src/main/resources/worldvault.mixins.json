@@ -13,6 +13,7 @@
     "MinecraftServerMixin",
     "IntegratedServerMixin",
     "LevelSessionMixin",
+    "LevelStorageMixin",
     "StorageIoWorkerMixin",
     "ThreadedAnvilChunkStorageMixin",
     "WorldSaveHandlerMixin",
