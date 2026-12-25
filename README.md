@@ -7,11 +7,12 @@ Back up selected singleplayer worlds to your own SMB share, then pick them up fr
 
 ## What it does
 
-- Backs up enabled worlds on pause and after Save & Quit.
+- Backs up enabled worlds on pause and after Save & Quit. Only the files that changed are uploaded.
 - Checks the NAS before an enabled world opens and downloads a newer copy when your local world has not changed.
 - Asks before replacing anything. Choose Keep both / Use cloud / Cancel.
 - Shows when another device has a world open, with Take over / Cancel.
-- Keeps gameplay on local files. The NAS stores archives and a checkout marker, not a live world.
+- Re-checks some of the backup on the NAS after each Save & Quit and repairs damaged files.
+- Keeps gameplay on local files. The NAS stores backups and a checkout marker, not a live world.
 
 Syncing and recovery details are in [docs/architecture.md](docs/architecture.md).
 
@@ -42,6 +43,7 @@ Syncing and recovery details are in [docs/architecture.md](docs/architecture.md)
 
 This is an alpha test build. Back up your `saves/` folder before you try it.
 
+- **Update WorldVault on every device that shares a world.** 0.1.1 and older can't open backups made by newer versions. They show "Unsupported WorldVault archive format" and leave the backup alone. Your existing backups keep working, and the first backup after updating uploads the whole world once.
 - The SMB password is stored obscured, not encrypted, in `worldvault/connection.secret`. Anyone who can read your game folder can recover it.
 - If Minecraft reports a save error, that world stops uploading until you open it and quit cleanly once. The clean quit uploads normally.
 - A completed backup is the cross-device recovery point. A vanilla autosave stays local.
