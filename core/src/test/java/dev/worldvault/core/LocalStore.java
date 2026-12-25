@@ -14,6 +14,7 @@ final class LocalStore implements VaultStore {
     boolean uncertainRename;
     boolean failRead;
     int failRenames;
+    final List<String> reads = new ArrayList<>();
 
     LocalStore(Path root) throws IOException { this.root = root; Files.createDirectories(root); }
     private Path resolve(String path) { return root.resolve(VaultStore.path(path)); }
@@ -28,6 +29,7 @@ final class LocalStore implements VaultStore {
     }
     @Override public void mkdirs(String directory) throws IOException { Files.createDirectories(resolve(directory)); }
     @Override public InputStream read(String path) throws IOException {
+        reads.add(path);
         if (failRead && path.endsWith(".wva")) throw new IOException("NAS read failed");
         return Files.newInputStream(resolve(path));
     }

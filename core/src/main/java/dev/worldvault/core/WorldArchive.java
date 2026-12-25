@@ -6,6 +6,7 @@ import java.nio.file.attribute.BasicFileAttributes;
 import java.security.*;
 import java.util.*;
 import java.util.concurrent.*;
+import java.util.function.ToLongFunction;
 import java.util.zip.*;
 
 public final class WorldArchive {
@@ -13,7 +14,7 @@ public final class WorldArchive {
     static final String UNSUPPORTED = "Unsupported WorldVault archive format";
     static final long MAX_BYTES = 1L << 40;
     static final int MAX_ENTRIES = 1_000_000;
-    private static final int HASH_THREADS = 4;
+    private static final int FILE_THREADS = 4;
     private final long maxBytes;
     private final TransferProgress progress;
     private final int maxEntries;
@@ -129,6 +130,81 @@ public final class WorldArchive {
         }
     }
 
+    /** Where a local copy of a file might be. It may be missing or different, so its content is always checked. */
+    @FunctionalInterface interface LocalCopy { Path find(WorldManifest.Entry file); }
+    /** Opens the NAS copy of a file. */
+    @FunctionalInterface interface StoredCopy { InputStream open(WorldManifest.Entry file) throws IOException; }
+
+    /**
+     * Builds a world in a new folder, taking each file from the first place that holds exactly the listed content.
+     * Without {@code stored}, every file must be available locally. A failure removes only the new folder.
+     */
+    Extracted assemble(WorldManifest manifest, List<LocalCopy> local, StoredCopy stored, Path destination) throws IOException {
+        Files.createDirectory(destination);
+        boolean complete = false;
+        try {
+            List<Callable<Attempt>> attempts = new ArrayList<>();
+            for (var entry : manifest.entries()) {
+                Path target = destination.resolve(entry.path());
+                if (entry.directory()) Files.createDirectories(target);
+                else if (entry.size() > 0) attempts.add(() -> copyLocal(entry, local, target));
+                else if (!write(InputStream.nullInputStream(), entry, target)) throw new IOException("Invalid world manifest");
+            }
+            List<Attempt> finished = inParallel("extract", attempts, attempt -> attempt.copied() ? attempt.file().size() : 0);
+            long total = 0;
+            for (Attempt attempt : finished) if (attempt.copied()) total += attempt.file().size();
+            for (Attempt attempt : finished) {
+                if (attempt.copied()) continue;
+                if (stored == null) throw attempt.reason();
+                WorldManifest.Entry file = attempt.file();
+                total += file.size();
+                progress.update("extract", total);
+                try (InputStream in = stored.open(file)) {
+                    if (!write(in, file, destination.resolve(file.path()))) throw new IOException("The NAS backup of " + file.path() + " is damaged");
+                }
+            }
+            complete = true;
+            return new Extracted(manifest.revision(), manifest.fingerprint());
+        } finally {
+            if (!complete) deleteTree(destination);
+        }
+    }
+
+    /** The reason is set only when a local copy was tried and could not be used. */
+    private record Attempt(WorldManifest.Entry file, boolean copied, IOException reason) { }
+
+    private static Attempt copyLocal(WorldManifest.Entry file, List<LocalCopy> local, Path target) {
+        IOException reason = null;
+        for (LocalCopy place : local) {
+            Path source = place.find(file);
+            try {
+                if (Files.isRegularFile(source, LinkOption.NOFOLLOW_LINKS) && Files.size(source) == file.size()) {
+                    try (InputStream in = Files.newInputStream(source, LinkOption.NOFOLLOW_LINKS)) {
+                        if (write(in, file, target)) return new Attempt(file, true, null);
+                    }
+                }
+                reason = new IOException("World changed while it was being copied: " + file.path());
+            } catch (IOException e) { reason = e; }
+        }
+        return new Attempt(file, false, reason);
+    }
+
+    /** Creates the file only if the source holds exactly the listed content. */
+    static boolean write(InputStream source, WorldManifest.Entry file, Path target) throws IOException {
+        boolean matches = false;
+        OutputStream created = Files.newOutputStream(target, StandardOpenOption.CREATE_NEW);
+        try {
+            MessageDigest hash = sha256();
+            try (created) { copy(source, created, file.size(), hash); }
+            matches = source.read() == -1 && HexFormat.of().formatHex(hash.digest()).equals(file.sha256());
+        } catch (EOFException e) {
+            return false;
+        } finally {
+            if (!matches) Files.delete(target);
+        }
+        return matches;
+    }
+
     public String fingerprint(Path world) throws IOException {
         return WorldManifest.fingerprint(scan(world));
     }
@@ -157,28 +233,31 @@ public final class WorldArchive {
                 files.add(() -> hash(file, name, size));
             }
         } catch (UncheckedIOException e) { throw e.getCause(); }
-        hashAll(files, entries);
+        entries.addAll(inParallel("hash", files, WorldManifest.Entry::size));
         entries.sort(Comparator.comparing(WorldManifest.Entry::path));
         return List.copyOf(entries);
     }
 
-    /** Only reading and hashing leave the calling thread; progress is still reported from it. */
-    private void hashAll(List<Callable<WorldManifest.Entry>> files, List<WorldManifest.Entry> entries) throws IOException {
-        if (files.isEmpty()) return;
-        int threads = Math.min(files.size(), Math.min(HASH_THREADS, Runtime.getRuntime().availableProcessors()));
+    /**
+     * Only local file work leaves the calling thread; progress is still reported from it. No work is still running
+     * when this returns or fails.
+     */
+    private <T> List<T> inParallel(String phase, List<Callable<T>> work, ToLongFunction<T> bytes) throws IOException {
+        if (work.isEmpty()) return List.of();
+        int threads = Math.min(work.size(), Math.min(FILE_THREADS, Runtime.getRuntime().availableProcessors()));
         ExecutorService pool = Executors.newFixedThreadPool(threads, r -> {
-            Thread thread = new Thread(r, "WorldVault hashing"); thread.setDaemon(true); return thread;
+            Thread thread = new Thread(r, "WorldVault files"); thread.setDaemon(true); return thread;
         });
         try {
-            var finished = new ExecutorCompletionService<WorldManifest.Entry>(pool);
-            files.forEach(finished::submit);
+            List<T> results = new ArrayList<>();
             long total = 0;
-            for (int i = 0; i < files.size(); i++) {
-                WorldManifest.Entry entry = finished.take().get();
-                entries.add(entry);
-                total += entry.size();
-                progress.update("hash", total);
+            for (Future<T> pending : work.stream().map(pool::submit).toList()) {
+                T result = pending.get();
+                results.add(result);
+                total += bytes.applyAsLong(result);
+                progress.update(phase, total);
             }
+            return results;
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw new IOException("Interrupted while reading the world", e);

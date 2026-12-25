@@ -159,10 +159,19 @@ public final class RevisionRepository {
     }
 
     public WorldArchive.Extracted downloadWorld(UUID id, long number, Path destination, VaultStore.Lease lease) throws IOException {
+        return downloadWorld(id, number, destination, List.of(), lease);
+    }
+
+    /** Downloads only the files that no local copy matches. Format 1 revisions always download whole. */
+    WorldArchive.Extracted downloadWorld(UUID id, long number, Path destination, List<WorldArchive.LocalCopy> local,
+                                         VaultStore.Lease lease) throws IOException {
         lease.check();
         boolean extracted = false;
-        try (InputStream input = store.read(path(id, number))) {
-            WorldArchive.Extracted result = archive.extract(input, destination);
+        try {
+            WorldManifest manifest = manifest(id, number).orElse(null);
+            WorldArchive.Extracted result;
+            if (manifest != null) result = archive.assemble(manifest, local, file -> content(id, file), destination);
+            else try (InputStream input = store.read(path(id, number))) { result = archive.extract(input, destination); }
             extracted = true;
             validate(result.revision(), id, number);
             lease.check();
@@ -174,6 +183,21 @@ public final class RevisionRepository {
             }
             throw e;
         }
+    }
+
+    /** Empty for a format 1 revision, which holds its own file contents. */
+    private Optional<WorldManifest> manifest(UUID id, long number) throws IOException {
+        try (InputStream input = store.read(path(id, number))) {
+            Optional<WorldManifest> manifest = WorldManifest.readIfManifest(input);
+            if (manifest.isPresent()) validate(manifest.get().revision(), id, number);
+            return manifest;
+        }
+    }
+
+    /** Opens the stored copy of a file. The caller must check what it reads. */
+    InputStream content(UUID id, WorldManifest.Entry file) throws IOException {
+        try { return store.read(objects(id) + "/" + file.sha256()); }
+        catch (IOException e) { throw new IOException("Could not read " + file.path() + " from the NAS backup. " + e.getMessage(), e); }
     }
 
     public void publish(Path captured, Revision revision, long base, VaultStore.Lease lease) throws IOException {
@@ -326,14 +350,7 @@ public final class RevisionRepository {
         Map<String, Long> stored = stored(id);
         if (stored.isEmpty()) return;
         Map<String, Long> referenced = new HashMap<>();
-        for (long number : numbers(id)) {
-            try (InputStream input = store.read(path(id, number))) {
-                WorldManifest manifest = WorldManifest.readIfManifest(input).orElse(null);
-                if (manifest == null) continue;
-                validate(manifest.revision(), id, number);
-                referenced.putAll(manifest.contents());
-            }
-        }
+        for (long number : numbers(id)) manifest(id, number).ifPresent(manifest -> referenced.putAll(manifest.contents()));
         // The exclusive lease means no other writer owns a temporary file.
         for (String name : stored.keySet()) {
             if (!name.matches(STORED) || referenced.containsKey(name)) continue;

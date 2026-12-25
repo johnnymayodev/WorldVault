@@ -160,6 +160,54 @@ class IncrementalRevisionTest {
     }
 
     @ParameterizedTest @EnumSource(Fault.class)
+    void aDownloadIsCompleteOrLeavesNothing(Fault fault) throws IOException {
+        Staged first = first(), second = second(first);
+        Path local = first.manifest.resolveSibling("world");
+        Path target = root.resolve("download");
+        int ignored = 0;
+        for (int request = 1; ; request++) {
+            var nas = new MemoryStore();
+            publish(nas, first);
+            publish(nas, second);
+            var repository = new RevisionRepository(nas, archive);
+            nas.fail(fault, request);
+            boolean failed = false;
+            try (var lease = repository.lock(ID)) {
+                var result = repository.downloadWorld(ID, 2, target, List.of(file -> local.resolve(file.path())), lease);
+                assertEquals(new WorldArchive.Extracted(revision(2), second.world.fingerprint()), result);
+            } catch (IOException e) { failed = true; }
+            boolean finished = nas.requests < request;
+            if (failed) assertFalse(Files.exists(target), "left a partial world after request " + request);
+            else { assertEquals(second.world.fingerprint(), archive.fingerprint(target)); WorldArchive.deleteTree(target); }
+            if (finished) {
+                assertFalse(failed);
+                assertTrue(request > 15);
+                // Java ignores one failed read: the one looking for more data after a complete, checksummed manifest.
+                assertTrue(ignored <= (fault == Fault.REFUSED || fault == Fault.REPLY_LOST ? 1 : 0), ignored + " failures were ignored");
+                return;
+            }
+            if (!failed) ignored++;
+        }
+    }
+
+    @Test void aRevisionStoredUnderAnotherNumberIsNotDownloaded() throws IOException {
+        var nas = new MemoryStore();
+        var repository = new RevisionRepository(nas, archive);
+        Staged first = first();
+        publishFull(repository, first.manifest.resolveSibling("world"), 1);
+        nas.files.put(path(2), nas.files.get(path(1)));
+        publish(nas, stage(3, Map.of("level.dat", "level 3")));
+        nas.files.put(path(4), nas.files.get(path(3)));
+        Path target = root.resolve("download");
+        try (var lease = repository.lock(ID)) {
+            for (long wrong : List.of(2L, 4L)) {
+                assertThrows(IOException.class, () -> repository.downloadWorld(ID, wrong, target, lease));
+                assertFalse(Files.exists(target));
+            }
+        }
+    }
+
+    @ParameterizedTest @EnumSource(Fault.class)
     void anyFailedRequestWhilePruningKeepsTheLatestTwo(Fault fault) throws IOException {
         Staged first = first(), second = second(first);
         Staged third = stage(3, Map.of("level.dat", "level 3", "region/r.0.0.mca", KEPT), first, second);

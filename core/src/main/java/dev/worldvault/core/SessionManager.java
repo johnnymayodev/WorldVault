@@ -6,6 +6,9 @@ import java.util.*;
 
 public final class SessionManager {
     private static final System.Logger LOGGER = System.getLogger("WorldVault.SessionManager");
+    /** A snapshot of changed files only: what the world contains, and the contents it brings, named by hash. */
+    static final String MANIFEST = "manifest";
+    static final String CONTENTS = "objects";
     private static final Set<Path> REPORTED = java.util.concurrent.ConcurrentHashMap.newKeySet();
     private final Path cache;
     private final String endpoint;
@@ -119,6 +122,29 @@ public final class SessionManager {
         compatible(record.revision(), minecraftVersion, dataVersion, owner);
         if (!Files.isRegularFile(world(record).resolve("level.dat"))) throw new IOException("No complete local world to recover");
         return new Active(record, lease, false);
+    }
+
+    /**
+     * Gives a snapshot of changed files its whole world before it is preserved, so it no longer depends on the NAS.
+     * If that fails, the snapshot stays as it was.
+     */
+    void completeWorld(SessionRecord record, List<WorldArchive.LocalCopy> local) {
+        Path directory = directory(record);
+        Path manifest = directory.resolve(MANIFEST);
+        if (!Files.isRegularFile(manifest) || Files.exists(world(record))) return;
+        Path partial = directory.resolve("world.tmp");
+        try {
+            WorldManifest snapshot;
+            try (InputStream input = Files.newInputStream(manifest)) { snapshot = WorldManifest.read(input); }
+            List<WorldArchive.LocalCopy> sources = new ArrayList<>();
+            sources.add(file -> directory.resolve(CONTENTS).resolve(file.sha256()));
+            sources.addAll(local);
+            WorldArchive.deleteTree(partial);
+            archive.assemble(snapshot, sources, file -> repository.content(record.revision().worldId(), file), partial);
+            Files.move(partial, world(record));
+        } catch (IOException | RuntimeException e) {
+            LOGGER.log(System.Logger.Level.WARNING, "WorldVault kept only the changed files of the snapshot in " + directory, e);
+        }
     }
 
     public Path world(SessionRecord record) { return directory(record).resolve("world"); }

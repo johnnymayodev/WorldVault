@@ -115,11 +115,11 @@ class WorldArchiveTest {
         var stopped = new IllegalStateException("stopped");
         assertSame(stopped, assertThrows(IllegalStateException.class,
                 () -> new WorldArchive((phase, bytes) -> { throw stopped; }).scan(world)));
-        assertNoHashing();
+        assertNoFileWork();
         Path unreadable = world.resolve("file-3");
         Assumptions.assumeTrue(unreadable.toFile().setReadable(false) && !Files.isReadable(unreadable));
         assertThrows(AccessDeniedException.class, () -> archive.scan(world));
-        assertNoHashing();
+        assertNoFileWork();
     }
 
     @Test void interruptedScanStopsAndKeepsTheFlag() throws IOException {
@@ -127,15 +127,98 @@ class WorldArchiveTest {
         Thread.currentThread().interrupt();
         try { assertThrows(IOException.class, () -> archive.scan(world)); }
         finally { assertTrue(Thread.interrupted()); }
-        assertNoHashing();
+        assertNoFileWork();
     }
 
     /** A finished pool thread may linger briefly, so look for one still running archive code. */
-    static void assertNoHashing() {
+    static void assertNoFileWork() {
         for (var thread : Thread.getAllStackTraces().entrySet()) {
-            if (!thread.getKey().getName().equals("WorldVault hashing")) continue;
+            if (!thread.getKey().getName().equals("WorldVault files")) continue;
             for (var frame : thread.getValue()) assertNotEquals(WorldArchive.class.getName(), frame.getClassName());
         }
+    }
+
+    WorldManifest manifest(Path world) throws IOException { return new WorldManifest(revision, archive.scan(world)); }
+
+    /** Reads a file of the source world as if it were stored on the NAS. */
+    static WorldArchive.StoredCopy stored(Path world, List<String> asked) {
+        return file -> { asked.add(file.path()); return Files.newInputStream(world.resolve(file.path())); };
+    }
+
+    @Test void assemblyTakesEachFileFromTheFirstPlaceThatStillMatches() throws IOException {
+        Path world = fixture();
+        Files.createDirectories(world.resolve("data/empty"));
+        Files.writeString(world.resolve("data/zero.dat"), "");
+        var manifest = manifest(world);
+        Path near = Files.createDirectories(root.resolve("near/playerdata")).getParent();
+        Files.writeString(near.resolve("level.dat"), "LEVEL");
+        Files.writeString(near.resolve("playerdata/player.dat"), "playerdata/player.dat");
+        Path far = Files.createDirectories(root.resolve("far/datapacks/test/data.json")).getParent().getParent().getParent();
+        Files.writeString(far.resolve("level.dat"), "level");
+        Files.writeString(far.resolve("playerdata"), "not a folder");
+        List<String> asked = new ArrayList<>();
+        Path target = root.resolve("target");
+        var result = archive.assemble(manifest, List.of(file -> near.resolve(file.path()), file -> far.resolve(file.path())), stored(world, asked), target);
+        assertEquals(new WorldArchive.Extracted(revision, archive.fingerprint(world)), result);
+        assertEquals(result.fingerprint(), archive.fingerprint(target));
+        assertEquals(List.of("datapacks/test/data.json", "dimensions/mod/moon/region/r.0.0.mca"), asked);
+        assertFalse(Files.exists(target.resolve("session.lock")));
+        assertNoFileWork();
+    }
+
+    @Test void onlyExactContentIsWritten() throws IOException {
+        Path target = root.resolve("file");
+        var file = WorldManifest.Entry.ofFile("file", 5, WorldArchive.sha256().digest("12345".getBytes()));
+        for (String wrong : List.of("", "1234", "12346", "123456")) {
+            assertFalse(WorldArchive.write(new ByteArrayInputStream(wrong.getBytes()), file, target), wrong);
+            assertFalse(Files.exists(target));
+        }
+        assertTrue(WorldArchive.write(new ByteArrayInputStream("12345".getBytes()), file, target));
+        assertEquals("12345", Files.readString(target));
+        assertThrows(FileAlreadyExistsException.class, () -> WorldArchive.write(new ByteArrayInputStream("12345".getBytes()), file, target));
+        assertEquals("12345", Files.readString(target));
+    }
+
+    @Test void failedAssemblyRemovesOnlyItsOwnFolder() throws IOException {
+        Path world = fixture();
+        var manifest = manifest(world);
+        Path target = root.resolve("target");
+        List<WorldArchive.LocalCopy> local = List.of(file -> world.resolve(file.path()));
+        List<WorldArchive.LocalCopy> onlyLevel = List.of(file -> world.resolve(file.path().equals("level.dat") ? "level.dat" : "missing"));
+        assertEquals("The NAS backup of datapacks/test/data.json is damaged", assertThrows(IOException.class,
+                () -> archive.assemble(manifest, onlyLevel, file -> new ByteArrayInputStream(new byte[(int) file.size()]), target)).getMessage());
+        assertFalse(Files.exists(target));
+        assertThrows(FileNotFoundException.class, () -> archive.assemble(manifest, onlyLevel, file -> { throw new FileNotFoundException(); }, target));
+        assertFalse(Files.exists(target));
+        assertEquals("World changed while it was being copied: datapacks/test/data.json",
+                assertThrows(IOException.class, () -> archive.assemble(manifest, onlyLevel, null, target)).getMessage());
+        assertFalse(Files.exists(target));
+        var stopped = new IllegalStateException("stopped");
+        assertSame(stopped, assertThrows(IllegalStateException.class,
+                () -> new WorldArchive((phase, bytes) -> { throw stopped; }).assemble(manifest, local, null, target)));
+        assertFalse(Files.exists(target));
+        assertNoFileWork();
+        List<WorldManifest.Entry> wrongEmptyFile = new ArrayList<>(manifest.entries());
+        wrongEmptyFile.add(new WorldManifest.Entry("zero.dat", false, 0, "0".repeat(64)));
+        assertThrows(IOException.class, () -> archive.assemble(new WorldManifest(revision, wrongEmptyFile), local, null, target));
+        assertFalse(Files.exists(target));
+
+        Files.createDirectory(target);
+        Files.writeString(target.resolve("important"), "keep");
+        assertThrows(FileAlreadyExistsException.class, () -> archive.assemble(manifest, local, null, target));
+        assertEquals("keep", Files.readString(target.resolve("important")));
+    }
+
+    @Test void namesThatCollideOnThisDiskNeverMixContents() throws IOException {
+        List<WorldManifest.Entry> entries = new ArrayList<>();
+        for (String name : List.of("Map.dat", "level.dat", "map.dat"))
+            entries.add(WorldManifest.Entry.ofFile(name, name.length(), WorldArchive.sha256().digest(name.getBytes())));
+        var manifest = new WorldManifest(revision, entries);
+        Path target = root.resolve("target");
+        try {
+            archive.assemble(manifest, List.of(), file -> new ByteArrayInputStream(file.path().getBytes()), target);
+            assertEquals(manifest.fingerprint(), archive.fingerprint(target));
+        } catch (FileAlreadyExistsException e) { assertFalse(Files.exists(target)); }
     }
 
     @Test void captureRejectsLinks() throws IOException {

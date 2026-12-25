@@ -190,6 +190,7 @@ public final class SyncCoordinator {
                               List<SessionRecord> superseded) throws IOException {
         Path staging = staging();
         Path extractedWorld = staging.resolve("world");
+        List<WorldArchive.LocalCopy> local = List.of(file -> world.resolve(file.path()));
         try {
             Revision expected;
             try { expected = repository.inspect(setting.worldId(), latest); }
@@ -197,9 +198,10 @@ public final class SyncCoordinator {
             SessionManager.compatible(expected, version, dataVersion, owner);
             WorldArchive.Extracted extracted;
             try {
-                extracted = repository.downloadWorld(setting.worldId(), latest, extractedWorld, lease);
+                extracted = repository.downloadWorld(setting.worldId(), latest, extractedWorld, local, lease);
                 if (!expected.equals(extracted.revision())) throw new IOException("World metadata changed during download");
             } catch (IOException e) { throw new CloudReadException(e); }
+            for (var conflict : superseded) sessions.completeWorld(conflict, local);
             localCheck.check(setting.directory());
             Files.createDirectories(replaced);
             Path original = replaced.resolve(setting.directory() + "-" + clock.millis() + "-" + UUID.randomUUID());
@@ -236,17 +238,13 @@ public final class SyncCoordinator {
         Path target = unique(world.getParent(), world.getFileName() + " (" + device.name() + ")");
         Path staged = staging();
         Path stagedWorld = staged.resolve("world");
-        Path captured = null;
         try {
-            captured = Files.createTempFile(cache, "keep-", ".wva");
             Revision metadata = new Revision(UUID.randomUUID(), 1, target.getFileName().toString(), version, dataVersion, owner);
-            try (OutputStream out = Files.newOutputStream(captured)) { archive.capture(world, metadata, out); }
-            try (InputStream in = Files.newInputStream(captured)) { archive.extract(in, stagedWorld); }
+            archive.assemble(new WorldManifest(metadata, archive.scan(world)), List.of(file -> world.resolve(file.path())), null, stagedWorld);
             move.move(stagedWorld, target);
             preferences.toggle(target.getFileName().toString(), endpoint, owner, false);
         } finally {
             try { WorldArchive.deleteTree(staged); } catch (IOException ignored) { }
-            if (captured != null) try { Files.deleteIfExists(captured); } catch (IOException ignored) { }
         }
     }
 
@@ -262,6 +260,8 @@ public final class SyncCoordinator {
             try {
                 var extracted = repository.downloadWorld(id, latest, extractedWorld, lease);
                 if (!expected.equals(extracted.revision())) throw new IOException("World metadata changed during download");
+                List<SessionRecord> snapshots = sessions.pending().stream().filter(pending -> pending.revision().worldId().equals(id)).toList();
+                for (var pending : snapshots) sessions.completeWorld(pending, List.of());
                 Path original = setting == null ? null : saves.resolve(setting.directory());
                 Path target = original != null && !Files.exists(original, LinkOption.NOFOLLOW_LINKS) ? original : unique(saves, expected.name());
                 List<SessionRecord> preserved = new ArrayList<>();
@@ -269,8 +269,7 @@ public final class SyncCoordinator {
                 try {
                     move.move(extractedWorld, target);
                     installed = true;
-                    for (var pending : sessions.pending()) {
-                        if (!pending.revision().worldId().equals(id)) continue;
+                    for (var pending : snapshots) {
                         Files.createDirectories(replaced);
                         move.move(sessions.directory(pending), replaced.resolve("restored-" + pending.id()));
                         preserved.add(pending);
