@@ -14,7 +14,7 @@ class IncrementalSyncTest extends SyncCoordinatorTest {
         Path staged = Files.createTempDirectory(root, "staged-");
         var manifest = stage(source, revision, staged, archive.scan(source));
         try (var lease = repository.lock(revision.worldId())) {
-            repository.publish(staged.resolve("manifest"), staged.resolve("objects"), revision.number() - 1, lease, LeaseHeartbeat.NONE);
+            repository.publish(staged.resolve("manifest"), staged.resolve("objects"), revision.number() - 1, lease, LeaseHeartbeat.NONE, missing -> { });
             repository.prune(revision.worldId(), lease);
         }
         assertEquals(manifest.revision(), repository.inspect(revision.worldId(), revision.number()));

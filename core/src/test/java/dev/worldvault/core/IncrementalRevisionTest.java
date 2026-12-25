@@ -61,7 +61,7 @@ class IncrementalRevisionTest {
     static void publish(VaultStore nas, Staged staged) throws IOException {
         var repository = new RevisionRepository(nas, new WorldArchive());
         try (var lease = repository.lock(ID)) {
-            repository.publish(staged.manifest, staged.contents, staged.number() - 1, lease, LeaseHeartbeat.NONE);
+            repository.publish(staged.manifest, staged.contents, staged.number() - 1, lease, LeaseHeartbeat.NONE, missing -> { });
         }
     }
 
@@ -384,7 +384,7 @@ class IncrementalRevisionTest {
         byte[] foreign = {1};
         try (var lease = repository.lock(ID)) {
             assertThrows(RevisionRepository.ConflictException.class, () -> repository.publish(second.manifest, second.contents, 1, lease,
-                    held -> { if (nas.sent > 0) nas.files.putIfAbsent(path(2), foreign); }));
+                    held -> { if (nas.sent > 0) nas.files.putIfAbsent(path(2), foreign); }, missing -> { }));
         }
         assertSame(foreign, nas.files.get(path(2)));
     }
@@ -396,7 +396,7 @@ class IncrementalRevisionTest {
         var repository = new RevisionRepository(nas, archive);
         try (var lease = repository.lock(ID)) {
             assertThrows(IOException.class, () -> repository.publish(first.manifest, first.contents, 0, lease,
-                    held -> nas.files.remove(OBJECTS + lost)));
+                    held -> nas.files.remove(OBJECTS + lost), missing -> { }));
         }
         assertEquals(List.of(), revisions(nas));
         publish(nas, first);
@@ -429,7 +429,7 @@ class IncrementalRevisionTest {
         List<Long> totals = new ArrayList<>();
         var repository = new RevisionRepository(nas, archive, (phase, bytes) -> { assertEquals("upload", phase); totals.add(bytes); });
         int[] beats = {0};
-        try (var lease = repository.lock(ID)) { repository.publish(first.manifest, first.contents, 0, lease, held -> beats[0]++); }
+        try (var lease = repository.lock(ID)) { repository.publish(first.manifest, first.contents, 0, lease, held -> beats[0]++, missing -> { }); }
         assertEquals(totals.stream().sorted().toList(), totals);
         assertEquals(nas.sent, totals.get(totals.size() - 1));
         // Every content and the manifest is sent and read back at least once.

@@ -211,18 +211,21 @@ public final class RevisionRepository {
         commit(captured, revision, expected, base, 0, lease, heartbeat);
     }
 
+    /** Told which contents the NAS lacks before any is uploaded, so it can make sure they are all available. */
+    @FunctionalInterface interface ContentCheck { void require(Set<String> missing) throws IOException; }
+
     /**
      * Publishes a manifest after storing the contents the NAS lacks, read from a folder of files named by hash.
      * Renaming the manifest is the only commit point: an earlier failure leaves the previous revision intact, and
      * the next attempt reuses every content that finished.
      */
-    public void publish(Path manifest, Path contents, long base, VaultStore.Lease lease, LeaseHeartbeat heartbeat) throws IOException {
+    void publish(Path manifest, Path contents, long base, VaultStore.Lease lease, LeaseHeartbeat heartbeat, ContentCheck check) throws IOException {
         lease.check();
         WorldManifest world;
         try (InputStream input = Files.newInputStream(manifest)) { world = WorldManifest.read(input); }
         byte[] expected = hash(Files.newInputStream(manifest), lease, heartbeat);
         if (published(world.revision(), expected, base, lease, heartbeat)) return;
-        long sent = storeMissing(world, contents, lease, heartbeat);
+        long sent = storeMissing(world, contents, lease, heartbeat, check);
         commit(manifest, world.revision(), expected, base, sent, lease, heartbeat);
     }
 
@@ -255,11 +258,13 @@ public final class RevisionRepository {
     }
 
     /** Uploads every content the NAS lacks and returns the bytes sent. */
-    private long storeMissing(WorldManifest manifest, Path contents, VaultStore.Lease lease, LeaseHeartbeat heartbeat) throws IOException {
+    private long storeMissing(WorldManifest manifest, Path contents, VaultStore.Lease lease, LeaseHeartbeat heartbeat,
+                              ContentCheck check) throws IOException {
         UUID id = manifest.revision().worldId();
         Map<String, Long> stored = stored(id);
         Map<String, Long> missing = missing(manifest, stored);
         if (missing.isEmpty()) return 0;
+        check.require(missing.keySet());
         for (var content : missing.entrySet()) {
             Path local = contents.resolve(content.getKey());
             if (!Files.isRegularFile(local) || Files.size(local) != content.getValue()) throw new IOException("Local backup copy is incomplete");
@@ -322,6 +327,11 @@ public final class RevisionRepository {
             uncertain.addSuppressed(new IOException("Rename unconfirmed"));
             throw uncertain;
         }
+    }
+
+    /** The contents a new revision would have to upload. True only while the caller holds the lease. */
+    Set<String> missing(WorldManifest manifest) throws IOException {
+        return missing(manifest, stored(manifest.revision().worldId())).keySet();
     }
 
     /** Stored contents and their sizes, by name. Empty before a world's first incremental backup. */

@@ -38,11 +38,22 @@ class SessionManagerTest {
         return repository.list().get(0);
     }
 
-    SessionManager.Active open(SessionManager target, Revision remote, String version, int dataVersion, UUID account) throws IOException {
-        SessionManager.compatible(remote, version, dataVersion, account);
-        if (target.pending().stream().anyMatch(p -> p.revision().worldId().equals(remote.worldId()))) throw new IOException("Pending progress");
+    Path download(Revision remote) throws IOException {
         Path downloaded = root.resolve("download-" + UUID.randomUUID());
         try (var lease = repository.lock(remote.worldId())) { repository.download(remote.worldId(), remote.number(), downloaded, lease); }
+        return downloaded;
+    }
+
+    SessionManager.Active open(SessionManager target, Revision remote, String version, int dataVersion, UUID account) throws IOException {
+        return open(target, remote, version, dataVersion, account, "saved level");
+    }
+
+    /** Downloads a revision, plays it until it has the given level, and stages the result. */
+    SessionManager.Active open(SessionManager target, Revision remote, String version, int dataVersion, UUID account, String level) throws IOException {
+        SessionManager.compatible(remote, version, dataVersion, account);
+        if (target.pending().stream().anyMatch(p -> p.revision().worldId().equals(remote.worldId()))) throw new IOException("Pending progress");
+        Path downloaded = download(remote);
+        Files.writeString(downloaded.resolve("level.dat"), level);
         var active = target.backupWorld(downloaded, remote.next());
         active.playing();
         return active;
@@ -51,9 +62,11 @@ class SessionManagerTest {
     @Test void anotherDeviceCanOpenPublishedWorld() throws IOException {
         Revision remote = publishFirst();
         try (var active = open(manager("other-device"), remote, "1.20.1", 3465, owner)) {
-            assertEquals("saved level", Files.readString(active.world().resolve("level.dat")));
             assertEquals(1, active.record().base());
+            active.savedAndClosed();
+            active.publish();
         }
+        assertEquals("saved level", Files.readString(download(remote.next()).resolve("level.dat")));
         assertTrue(manager.pending().isEmpty());
     }
 
@@ -66,8 +79,7 @@ class SessionManagerTest {
 
     @Test void uploadFailurePreservesLastRevisionAndLocalProgress() throws IOException {
         Revision remote = publishFirst();
-        try (var active = open(manager, remote, "1.20.1", 3465, owner)) {
-            Files.writeString(active.world().resolve("level.dat"), "new progress");
+        try (var active = open(manager, remote, "1.20.1", 3465, owner, "new progress")) {
             active.savedAndClosed();
             store.failUpload = true;
             assertThrows(IOException.class, active::publish);
@@ -76,10 +88,10 @@ class SessionManagerTest {
         SessionManager restarted = manager("cache");
         assertEquals(1, restarted.pending().size());
         store.failUpload = false;
-        try (var recovered = restarted.recover(restarted.pending().get(0), "1.20.1", 3465, owner)) {
-            assertEquals("new progress", Files.readString(recovered.world().resolve("level.dat")));
+        try (var recovered = restarted.recover(restarted.pending().get(0), "1.20.1", 3465, owner, null)) {
             recovered.publish();
         }
+        assertEquals("new progress", Files.readString(download(remote.next()).resolve("level.dat")));
         assertEquals(2, repository.latest(remote.worldId()));
         assertTrue(restarted.pending().isEmpty());
     }
@@ -87,7 +99,7 @@ class SessionManagerTest {
     @Test void crashRequiresReopenAndCleanSave() throws IOException {
         Revision remote = publishFirst();
         try (var active = open(manager, remote, "1.20.1", 3465, owner)) { }
-        try (var recovered = manager.recover(manager.pending().get(0), "1.20.1", 3465, owner)) {
+        try (var recovered = manager.recover(manager.pending().get(0), "1.20.1", 3465, owner, null)) {
             assertThrows(IOException.class, recovered::publish);
             recovered.playing();
             recovered.savedAndClosed();
@@ -115,16 +127,16 @@ class SessionManagerTest {
 
     @Test void staleRevisionBecomesConflictAndCanBeForked() throws IOException {
         Revision remote = publishFirst();
-        try (var active = open(manager, remote, "1.20.1", 3465, owner)) { active.savedAndClosed(); }
+        try (var active = open(manager, remote, "1.20.1", 3465, owner, "this device")) { active.savedAndClosed(); }
         SessionManager other = manager("other");
-        try (var active = open(other, remote, "1.20.1", 3465, owner)) {
-            Files.writeString(active.world().resolve("level.dat"), "other device progress");
+        try (var active = open(other, remote, "1.20.1", 3465, owner, "other device progress")) {
             active.savedAndClosed();
             active.publish();
         }
-        try (var recovered = manager.recover(manager.pending().get(0), "1.20.1", 3465, owner)) {
+        try (var recovered = manager.recover(manager.pending().get(0), "1.20.1", 3465, owner, null)) {
             assertThrows(RevisionRepository.ConflictException.class, recovered::publish);
             assertEquals(SessionRecord.State.CONFLICT, recovered.record().state());
+            assertEquals("this device", Files.readString(recovered.world().resolve("level.dat")), "a conflict keeps a whole world");
             try (var fork = recovered.fork("Recovered copy")) { fork.publish(); }
         }
         assertEquals(2, repository.list().size());
@@ -161,9 +173,7 @@ class SessionManagerTest {
         try (var imported = manager.importWorld(source, "Imported", "1.20.1", 3465, owner)) { imported.publish(); }
         assertEquals("original", Files.readString(source.resolve("level.dat")));
         assertEquals("inventory", Files.readString(source.resolve("playerdata/player.dat")));
-        try (var opened = open(manager("fresh-device"), repository.list().get(0), "1.20.1", 3465, owner)) {
-            assertEquals("inventory", Files.readString(opened.world().resolve("playerdata/player.dat")));
-        }
+        assertEquals("inventory", Files.readString(download(repository.list().get(0)).resolve("playerdata/player.dat")));
     }
 
     @Test void damagedLatestRevisionDoesNotHideOtherWorldsOrPreviousRevision() throws IOException {
@@ -211,6 +221,23 @@ class SessionManagerTest {
         assertEquals(1, repository.latest(active.record().revision().worldId()));
         assertTrue(Files.isRegularFile(directory.resolve("session.properties")));
         assertTrue(Files.isRegularFile(directory.resolve("world/level.dat")));
+    }
+
+    @Test void recordsKeepTheirFormatAndUnknownFormatsAreLeftAlone() throws IOException {
+        var revision = new Revision(UUID.randomUUID(), 1, "World", "1.20.1", 3465, owner);
+        for (int format : List.of(1, 2)) {
+            var record = new SessionRecord(UUID.randomUUID(), "test-endpoint", revision, 0, SessionRecord.State.READY, format);
+            record.save(manager.directory(record));
+            assertEquals(record, SessionRecord.load(manager.directory(record)));
+            assertEquals(format, record.withState(SessionRecord.State.CONFLICT).format());
+        }
+        Path newer = manager.directory(manager.pending().get(0));
+        String saved = Files.readString(newer.resolve("session.properties"));
+        for (String format : List.of("format=3", "format=0", "format=", "other=2")) {
+            Files.writeString(newer.resolve("session.properties"), saved.replaceAll("format=[12]", format));
+            assertEquals(1, manager.pending().size());
+            assertEquals(List.of(newer), manager.unreadable());
+        }
     }
 
     @Test void cancellingEmptyCreationRemovesOnlyThatRecord() throws IOException {

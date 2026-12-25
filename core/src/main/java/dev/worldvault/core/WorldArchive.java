@@ -170,6 +170,39 @@ public final class WorldArchive {
         }
     }
 
+    /** No local place still has the content, so trying again cannot help. */
+    static final class GoneException extends IOException {
+        private GoneException(IOException reason) { super(reason.getMessage(), reason); }
+    }
+
+    /**
+     * Makes a folder of files named by hash hold each given content, copying those it lacks from the first local place
+     * that still has them.
+     */
+    void collect(WorldManifest manifest, Set<String> contents, List<LocalCopy> local, Path destination) throws IOException {
+        Map<String, WorldManifest.Entry> files = new LinkedHashMap<>();
+        for (var entry : manifest.entries()) if (contents.contains(entry.sha256())) files.putIfAbsent(entry.sha256(), entry);
+        List<Callable<WorldManifest.Entry>> copies = new ArrayList<>();
+        for (var file : files.values()) copies.add(() -> {
+            Path target = destination.resolve(file.sha256());
+            if (holds(target, file)) return file;
+            Path partial = destination.resolve(file.sha256() + ".tmp");
+            Files.deleteIfExists(partial);
+            Attempt attempt = copyLocal(file, local, partial);
+            if (!attempt.copied()) throw new GoneException(attempt.reason());
+            Files.move(partial, target, StandardCopyOption.REPLACE_EXISTING);
+            return file;
+        });
+        inParallel("capture", copies, WorldManifest.Entry::size);
+    }
+
+    private static boolean holds(Path path, WorldManifest.Entry file) {
+        try {
+            return Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS) && Files.size(path) == file.size()
+                    && hash(path, file.path(), file.size()).equals(file);
+        } catch (IOException e) { return false; }
+    }
+
     /** The reason is set only when a local copy was tried and could not be used. */
     private record Attempt(WorldManifest.Entry file, boolean copied, IOException reason) { }
 

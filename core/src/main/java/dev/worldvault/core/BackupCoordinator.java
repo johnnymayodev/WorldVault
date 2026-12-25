@@ -45,9 +45,9 @@ public final class BackupCoordinator {
                 throw new IOException("A previous backup needs recovery. Its local copy has been preserved.");
             }
             BackupPreferences.Setting previous = setting;
-            try (var recovered = sessions.recover(pending, version, dataVersion, owner)) {
+            try (var recovered = sessions.recover(pending, version, dataVersion, owner, source)) {
                 recovered.publish(() -> preferences.published(previous, pending.revision().number(), recovered.fingerprint()), heartbeat);
-            }
+            } catch (SessionManager.IncompleteException e) { incomplete.add(pending); continue; }
             setting = preferences.find(directory, endpoint, owner).orElseThrow();
         }
         Revision target = new Revision(setting.worldId(), setting.revision() + 1, name, version, dataVersion, owner);
@@ -61,6 +61,10 @@ public final class BackupCoordinator {
     public void delete(BackupPreferences.Setting setting) throws IOException {
         BackupPreferences.Setting current = preferences.find(setting.directory(), endpoint, owner).orElseThrow(() -> new IOException("Backup preference is missing"));
         if (!current.worldId().equals(setting.worldId()) || current.enabled()) throw new IOException("Disable backups before deleting NAS data");
+        // A waiting snapshot may share files with the NAS that are about to be deleted.
+        for (SessionRecord pending : sessions.pending()) {
+            if (pending.revision().worldId().equals(current.worldId())) sessions.completeWorld(pending, List.of());
+        }
         repository.deleteBackups(current.worldId());
         preferences.deleted(current);
     }

@@ -84,6 +84,10 @@ public final class SyncCoordinator {
         var setting = preferences.find(directory, endpoint, owner).orElse(null);
         if (setting == null || !setting.enabled()) return Result.of(Kind.PLAY);
         if (action == Action.NEW_HISTORY) {
+            // Nothing will look after the old history any more, so its snapshots must not depend on it.
+            for (var pending : sessions.pending()) {
+                if (pending.revision().worldId().equals(setting.worldId())) sessions.completeWorld(pending, filesIn(world));
+            }
             setting = preferences.restart(setting);
             try (var lease = repository.lock(setting.worldId())) { checkout(setting, lease); }
             catch (IOException e) { return Result.of(Kind.OFFLINE); }
@@ -119,12 +123,14 @@ public final class SyncCoordinator {
                 }
                 if (pending.state() != SessionRecord.State.READY && pending.state() != SessionRecord.State.PUBLISHING) { superseded.add(pending); continue; }
                 var previous = setting;
-                try (var recovered = sessions.recover(pending, version, dataVersion, owner, lease)) {
+                try (var recovered = sessions.recover(pending, version, dataVersion, owner, world, lease)) {
                     recovered.publish(() -> preferences.published(previous, pending.revision().number(), recovered.fingerprint()));
                     setting = preferences.find(directory, endpoint, owner).orElseThrow();
                 } catch (RevisionRepository.ConflictException e) {
                     conflict = true;
                     superseded.add(pending.withState(SessionRecord.State.CONFLICT));
+                } catch (SessionManager.IncompleteException e) {
+                    superseded.add(pending);
                 } catch (IOException e) { return Result.of(Kind.OFFLINE); }
             }
             try { latest = repository.latest(setting.worldId()); }
@@ -177,6 +183,8 @@ public final class SyncCoordinator {
         };
     }
 
+    private static List<WorldArchive.LocalCopy> filesIn(Path world) { return List.of(file -> world.resolve(file.path())); }
+
     private Path staging() throws IOException { return createStaging(cache, UUID.randomUUID()); }
 
     static Path createStaging(Path cache, UUID id) throws IOException {
@@ -190,7 +198,7 @@ public final class SyncCoordinator {
                               List<SessionRecord> superseded) throws IOException {
         Path staging = staging();
         Path extractedWorld = staging.resolve("world");
-        List<WorldArchive.LocalCopy> local = List.of(file -> world.resolve(file.path()));
+        List<WorldArchive.LocalCopy> local = filesIn(world);
         try {
             Revision expected;
             try { expected = repository.inspect(setting.worldId(), latest); }
@@ -240,7 +248,7 @@ public final class SyncCoordinator {
         Path stagedWorld = staged.resolve("world");
         try {
             Revision metadata = new Revision(UUID.randomUUID(), 1, target.getFileName().toString(), version, dataVersion, owner);
-            archive.assemble(new WorldManifest(metadata, archive.scan(world)), List.of(file -> world.resolve(file.path())), null, stagedWorld);
+            archive.assemble(new WorldManifest(metadata, archive.scan(world)), filesIn(world), null, stagedWorld);
             move.move(stagedWorld, target);
             preferences.toggle(target.getFileName().toString(), endpoint, owner, false);
         } finally {
