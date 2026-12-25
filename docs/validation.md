@@ -1,6 +1,6 @@
 # Validation and test status
 
-The current scope is ordinary local singleplayer worlds with opt-in cloud saves, controlled through Minecraft Options. Enabled worlds sync before opening; Manage Worlds includes Cloud Worlds downloads for another device. Other loaders and game versions remain deferred. Real NAS tests used one disposable folder and no live worlds. Versions 0.1.0 and 0.1.1 are published as alpha builds. Incremental backups are finished and tested locally but not released.
+The current scope is ordinary local singleplayer worlds with opt-in cloud saves, controlled through Minecraft Options. Enabled worlds sync before opening; Manage Worlds includes Cloud Worlds downloads for another device. Other loaders and game versions remain deferred. Real NAS tests used one disposable folder and no live worlds. Versions 0.1.0, 0.1.1, and 0.2.0 are published as alpha builds. Incremental backups were first released in 0.2.0.
 
 | Target | Status |
 | --- | --- |

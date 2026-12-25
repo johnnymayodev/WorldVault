@@ -28,7 +28,7 @@ Syncing and recovery details are in [docs/architecture.md](docs/architecture.md)
 ## Installation
 
 1. Download the mod JAR:
-   - [WorldVault 0.1.1 from GitHub](https://github.com/johnnymayodev/WorldVault/releases/download/v0.1.1/worldvault-fabric-1.20.1-0.1.1.jar) (latest)
+   - [WorldVault 0.2.0 from GitHub](https://github.com/johnnymayodev/WorldVault/releases/download/v0.2.0/worldvault-fabric-1.20.1-0.2.0.jar) (latest)
    - [All versions on Modrinth](https://modrinth.com/mod/worldvault-nas-sync/versions)
 2. Put the JAR in your Minecraft `mods/` folder. If you are updating, delete the old WorldVault JAR.
 3. Launch the game with a Fabric 1.20.1 profile.
