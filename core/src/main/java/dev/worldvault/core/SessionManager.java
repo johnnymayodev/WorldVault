@@ -6,17 +6,28 @@ import java.util.*;
 
 public final class SessionManager {
     private static final System.Logger LOGGER = System.getLogger("WorldVault.SessionManager");
+    private static final String MANIFEST = "manifest";
+    private static final String CONTENTS = "objects";
     private static final Set<Path> REPORTED = java.util.concurrent.ConcurrentHashMap.newKeySet();
     private final Path cache;
     private final String endpoint;
     private final RevisionRepository repository;
     private final WorldArchive archive;
+    private final Scanner scanner;
+
+    /** Lists a world for a new snapshot. */
+    @FunctionalInterface public interface Scanner { List<WorldManifest.Entry> scan(WorldArchive archive, Path world) throws IOException; }
 
     public SessionManager(Path cache, String endpoint, RevisionRepository repository, WorldArchive archive) throws IOException {
+        this(cache, endpoint, repository, archive, WorldArchive::scan);
+    }
+
+    public SessionManager(Path cache, String endpoint, RevisionRepository repository, WorldArchive archive, Scanner scanner) throws IOException {
         this.cache = cache.toAbsolutePath().normalize();
         this.endpoint = Objects.requireNonNull(endpoint);
         this.repository = repository;
         this.archive = archive;
+        this.scanner = scanner;
         Files.createDirectories(this.cache);
     }
 
@@ -49,9 +60,13 @@ public final class SessionManager {
     }
 
     public Active create(String name, String minecraftVersion, int dataVersion, UUID owner) throws IOException {
+        return create(name, minecraftVersion, dataVersion, owner, 1);
+    }
+
+    private Active create(String name, String minecraftVersion, int dataVersion, UUID owner, int format) throws IOException {
         Revision revision = new Revision(UUID.randomUUID(), 1, name, minecraftVersion, dataVersion, owner);
         VaultStore.Lease lease = repository.lock(revision.worldId());
-        SessionRecord record = new SessionRecord(UUID.randomUUID(), endpoint, revision, 0, SessionRecord.State.PREPARING);
+        SessionRecord record = new SessionRecord(UUID.randomUUID(), endpoint, revision, 0, SessionRecord.State.PREPARING, format);
         try {
             record.save(directory(record));
             return new Active(record, lease);
@@ -59,14 +74,14 @@ public final class SessionManager {
     }
 
     public Active importWorld(Path source, String name, String minecraftVersion, int dataVersion, UUID owner) throws IOException {
-        return snapshot(source, create(name, minecraftVersion, dataVersion, owner), () -> { });
+        return snapshot(source, create(name, minecraftVersion, dataVersion, owner, 2), () -> { });
     }
 
     public Active backupWorld(Path source, Revision target) throws IOException { return backupWorld(source, target, () -> { }); }
 
     public Active backupWorld(Path source, Revision target, CaptureConfirmation captured) throws IOException {
         VaultStore.Lease lease = repository.lock(target.worldId());
-        SessionRecord record = new SessionRecord(UUID.randomUUID(), endpoint, target, target.number() - 1, SessionRecord.State.PREPARING);
+        SessionRecord record = new SessionRecord(UUID.randomUUID(), endpoint, target, target.number() - 1, SessionRecord.State.PREPARING, 2);
         try {
             if (repository.latest(target.worldId()) != record.base()) throw new RevisionRepository.ConflictException();
             record.save(directory(record));
@@ -74,12 +89,15 @@ public final class SessionManager {
         return snapshot(source, new Active(record, lease), captured);
     }
 
+    /** Stages what the world contains and a copy of only the contents the NAS lacks, then releases the world. */
     private Active snapshot(Path source, Active active, CaptureConfirmation confirmation) throws IOException {
-        Path captured = directory(active.record).resolve("import.wva");
+        Path manifest = manifest(active.record), contents = contents(active.record);
         try {
-            try (OutputStream output = Files.newOutputStream(captured)) { archive.capture(source, active.record.revision(), output); }
-            try (InputStream input = Files.newInputStream(captured)) { archive.extract(input, active.world()); }
-            Files.delete(captured);
+            active.localWorld = source;
+            active.manifest = new WorldManifest(active.record.revision(), scanner.scan(archive, source));
+            Files.createDirectory(contents);
+            archive.collect(active.manifest, repository.missing(active.manifest), List.of(file -> source.resolve(file.path())), contents);
+            try (OutputStream output = Files.newOutputStream(manifest)) { active.manifest.write(output); }
         } catch (IOException | RuntimeException e) {
             // A resumed world explains a torn capture better than the file error it caused.
             try { confirmation.confirm(); }
@@ -89,9 +107,16 @@ public final class SessionManager {
         try { confirmation.confirm(); }
         catch (IOException e) { throw discard(active, e); }
         try {
+            // The world is already released, so waiting for the disk does not lengthen a pause.
+            try (var files = Files.list(contents)) { for (Path file : files.toList()) flush(file); }
+            flush(manifest);
             active.savedAndClosed();
             return active;
         } catch (IOException e) { active.close(); throw e; }
+    }
+
+    private static void flush(Path file) throws IOException {
+        try (var channel = java.nio.channels.FileChannel.open(file, StandardOpenOption.WRITE)) { channel.force(true); }
     }
 
     /** Removes a staging copy created by this capture; the source world is untouched. */
@@ -103,25 +128,73 @@ public final class SessionManager {
         return failure;
     }
 
-    public Active recover(SessionRecord record, String minecraftVersion, int dataVersion, UUID owner) throws IOException {
-        record = SessionRecord.load(directory(record));
-        if (!record.endpoint().equals(endpoint)) throw new IOException("Connect to the original NAS endpoint");
-        compatible(record.revision(), minecraftVersion, dataVersion, owner);
-        if (!Files.isRegularFile(world(record).resolve("level.dat"))) throw new IOException("No complete local world to recover");
+    /** Files that neither the NAS nor the snapshot has are taken from the local world if it still holds them. */
+    public Active recover(SessionRecord record, String minecraftVersion, int dataVersion, UUID owner, Path localWorld) throws IOException {
         VaultStore.Lease lease = repository.lock(record.revision().worldId());
-        try { return new Active(record, lease); }
-        catch (RuntimeException e) { lease.close(); throw e; }
+        try { return recover(record, minecraftVersion, dataVersion, owner, localWorld, lease, true); }
+        catch (IOException | RuntimeException e) { lease.close(); throw e; }
     }
 
-    public Active recover(SessionRecord record, String minecraftVersion, int dataVersion, UUID owner, VaultStore.Lease lease) throws IOException {
+    public Active recover(SessionRecord record, String minecraftVersion, int dataVersion, UUID owner, Path localWorld, VaultStore.Lease lease) throws IOException {
+        return recover(record, minecraftVersion, dataVersion, owner, localWorld, lease, false);
+    }
+
+    private Active recover(SessionRecord record, String minecraftVersion, int dataVersion, UUID owner, Path localWorld, VaultStore.Lease lease,
+                           boolean ownsLease) throws IOException {
         record = SessionRecord.load(directory(record));
         if (!record.endpoint().equals(endpoint)) throw new IOException("Connect to the original NAS endpoint");
         compatible(record.revision(), minecraftVersion, dataVersion, owner);
-        if (!Files.isRegularFile(world(record).resolve("level.dat"))) throw new IOException("No complete local world to recover");
-        return new Active(record, lease, false);
+        Active active = new Active(record, lease, ownsLease);
+        active.localWorld = localWorld;
+        active.recovered = true;
+        if (record.format() == 1) {
+            if (!Files.isRegularFile(world(record).resolve("level.dat"))) throw incomplete(record, null);
+            return active;
+        }
+        try (InputStream input = Files.newInputStream(manifest(record))) { active.manifest = WorldManifest.read(input); }
+        catch (IOException e) { throw incomplete(record, e); }
+        if (!active.manifest.revision().equals(record.revision())) throw incomplete(record, null);
+        return active;
+    }
+
+    /** Part of the snapshot is gone everywhere, so it can never be published and must not hold up later backups. */
+    public static final class IncompleteException extends IOException {
+        private IncompleteException(String message, IOException cause) { super(message, cause); }
+    }
+
+    /** Records it as an interrupted capture, so a later backup with the same number cannot make it a conflict. */
+    private IncompleteException incomplete(SessionRecord record, IOException cause) {
+        IncompleteException failure = new IncompleteException("Pending backup " + record.id() + " is no longer complete", cause);
+        try { record.withState(SessionRecord.State.PREPARING).save(directory(record)); }
+        catch (IOException e) { failure.addSuppressed(e); }
+        LOGGER.log(System.Logger.Level.WARNING, "WorldVault cannot publish a pending backup", failure);
+        return failure;
+    }
+
+    /**
+     * Gives a snapshot of changed files its whole world before it is preserved, so it no longer depends on the NAS.
+     * If that fails, the snapshot stays as it was.
+     */
+    void completeWorld(SessionRecord record, List<WorldArchive.LocalCopy> local) {
+        if (!Files.isRegularFile(manifest(record)) || Files.exists(world(record))) return;
+        Path partial = directory(record).resolve("world.tmp");
+        try {
+            WorldManifest snapshot;
+            try (InputStream input = Files.newInputStream(manifest(record))) { snapshot = WorldManifest.read(input); }
+            List<WorldArchive.LocalCopy> sources = new ArrayList<>();
+            sources.add(file -> contents(record).resolve(file.sha256()));
+            sources.addAll(local);
+            WorldArchive.deleteTree(partial);
+            archive.assemble(snapshot, sources, file -> repository.content(record.revision().worldId(), file), partial);
+            Files.move(partial, world(record));
+        } catch (IOException | RuntimeException e) {
+            LOGGER.log(System.Logger.Level.WARNING, "WorldVault kept only the changed files of the snapshot in " + directory(record), e);
+        }
     }
 
     public Path world(SessionRecord record) { return directory(record).resolve("world"); }
+    private Path manifest(SessionRecord record) { return directory(record).resolve(MANIFEST); }
+    private Path contents(SessionRecord record) { return directory(record).resolve(CONTENTS); }
     Path directory(SessionRecord record) { return cache.resolve(record.id().toString()); }
 
     public void retire(SessionRecord record, Path target) {
@@ -150,6 +223,9 @@ public final class SessionManager {
         private final boolean ownsLease;
         private boolean closed;
         private String fingerprint;
+        private Path localWorld;
+        private WorldManifest manifest;
+        private boolean recovered;
         public String fingerprint() { return fingerprint; }
 
         private Active(SessionRecord record, VaultStore.Lease lease) { this(record, lease, true); }
@@ -183,13 +259,13 @@ public final class SessionManager {
             Revision previous = record.revision();
             if (dataVersion != previous.dataVersion()) throw new IOException("Save data version changed unexpectedly");
             Revision revision = new Revision(previous.worldId(), previous.number(), name, previous.minecraftVersion(), dataVersion, previous.owner());
-            record = new SessionRecord(record.id(), endpoint, revision, record.base(), record.state());
+            record = new SessionRecord(record.id(), endpoint, revision, record.base(), record.state(), record.format());
             savedAndClosed();
         }
 
         public void savedAndClosed() throws IOException {
             ensureOpen();
-            if (!Files.isRegularFile(world().resolve("level.dat"))) throw new IOException("World has not been saved");
+            if (manifest == null && !Files.isRegularFile(world().resolve("level.dat"))) throw new IOException("World has not been saved");
             record = record.withState(SessionRecord.State.READY);
             record.save(directory(record));
         }
@@ -206,16 +282,21 @@ public final class SessionManager {
             lease.check();
             heartbeat.beat(lease);
             Path captured = directory(record).resolve("revision.wva");
-            if (record.state() != SessionRecord.State.PUBLISHING || !Files.isRegularFile(captured)) {
+            if (manifest != null) fingerprint = manifest.fingerprint();
+            else if (record.state() != SessionRecord.State.PUBLISHING || !Files.isRegularFile(captured)) {
                 try (OutputStream output = Files.newOutputStream(captured)) { fingerprint = archive.capture(world(), record.revision(), output); }
-                try (var channel = java.nio.channels.FileChannel.open(captured, StandardOpenOption.WRITE)) { channel.force(true); }
+                flush(captured);
             }
             record = record.withState(SessionRecord.State.PUBLISHING);
             record.save(directory(record));
-            try { repository.publish(captured, record.revision(), record.base(), lease, heartbeat); }
-            catch (RevisionRepository.ConflictException e) {
+            try {
+                if (manifest == null) repository.publish(captured, record.revision(), record.base(), lease, heartbeat);
+                else repository.publish(manifest(record), contents(record), record.base(), lease, heartbeat, this::require);
+            } catch (RevisionRepository.ConflictException e) {
                 record = record.withState(SessionRecord.State.CONFLICT);
                 record.save(directory(record));
+                // Later backups from the other device may remove the files this snapshot shares with the NAS.
+                completeWorld(record, localCopies());
                 throw e;
             }
             if (fingerprint == null) fingerprint = archive.fingerprint(world());
@@ -231,6 +312,21 @@ public final class SessionManager {
                 try { WorldArchive.deleteTree(directory); }
                 catch (IOException ignored) { }
             }
+        }
+
+        private List<WorldArchive.LocalCopy> localCopies() {
+            List<WorldArchive.LocalCopy> copies = new ArrayList<>();
+            copies.add(file -> world().resolve(file.path()));
+            if (localWorld != null) copies.add(file -> localWorld.resolve(file.path()));
+            return copies;
+        }
+
+        /** Staging just checked every content. After a restart, one may be damaged, or gone from the NAS that had it. */
+        private void require(Set<String> missing) throws IOException {
+            if (!recovered) return;
+            Files.createDirectories(contents(record));
+            try { archive.collect(manifest, missing, localCopies(), contents(record)); }
+            catch (WorldArchive.GoneException e) { throw incomplete(record, e); }
         }
 
         public Active fork(String name) throws IOException {

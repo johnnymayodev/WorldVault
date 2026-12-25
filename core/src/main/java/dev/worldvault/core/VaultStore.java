@@ -4,9 +4,12 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.util.List;
+import java.util.Map;
 
 public interface VaultStore extends AutoCloseable {
     List<String> list(String directory) throws IOException;
+    /** Every name in the directory with its size in bytes. The size of a subdirectory means nothing. */
+    Map<String, Long> sizes(String directory) throws IOException;
     void mkdirs(String directory) throws IOException;
     InputStream read(String path) throws IOException;
     Upload upload(String path) throws IOException;

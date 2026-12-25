@@ -20,13 +20,27 @@ public final class Waits {
                 Thread.currentThread().interrupt();
                 future.cancel(false);
                 throw new IOException("Interrupted while waiting for the world", e);
-            } catch (ExecutionException e) {
-                Throwable cause = e.getCause();
-                if (cause instanceof IOException io) throw io;
-                if (cause instanceof RuntimeException runtime) throw runtime;
-                if (cause instanceof Error error) throw error;
-                throw new IOException(cause);
-            }
+            } catch (ExecutionException e) { throw failure(e); }
         }
+    }
+
+    /** The original failure as an IOException; unchecked failures are thrown as they are. */
+    static IOException failure(ExecutionException e) {
+        Throwable cause = e.getCause();
+        if (cause instanceof IOException io) return io;
+        if (cause instanceof RuntimeException runtime) throw runtime;
+        if (cause instanceof Error error) throw error;
+        return new IOException(cause);
+    }
+
+    /** Cancels remaining work and returns only once every thread has finished, keeping the interrupt flag. */
+    static void stop(ExecutorService pool) {
+        pool.shutdownNow();
+        boolean interrupted = false;
+        while (true) {
+            try { if (pool.awaitTermination(1, TimeUnit.MINUTES)) break; }
+            catch (InterruptedException e) { interrupted = true; }
+        }
+        if (interrupted) Thread.currentThread().interrupt();
     }
 }

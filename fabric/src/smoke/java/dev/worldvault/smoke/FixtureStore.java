@@ -4,23 +4,45 @@ import dev.worldvault.core.VaultStore;
 import java.io.*;
 import java.nio.channels.*;
 import java.nio.file.*;
-import java.util.List;
+import java.util.*;
+import java.util.concurrent.atomic.AtomicLong;
 
 final class FixtureStore implements VaultStore {
     private final Path root;
     volatile boolean failArchiveUpload;
+    volatile String failedUpload;
+    /** Bytes uploaded so far: everything, and only the contents of world files. */
+    final AtomicLong sent = new AtomicLong();
+    final AtomicLong sentContents = new AtomicLong();
     FixtureStore(Path root) throws IOException { this.root = root; Files.createDirectories(root); }
     private Path resolve(String name) { return root.resolve(VaultStore.path(name)); }
     public List<String> list(String directory) throws IOException {
         try (var paths = Files.list(resolve(directory))) { return paths.map(p -> p.getFileName().toString()).toList(); }
     }
+    public Map<String, Long> sizes(String directory) throws IOException {
+        Map<String, Long> sizes = new HashMap<>();
+        for (String name : list(directory)) sizes.put(name, Files.size(resolve(directory).resolve(name)));
+        return sizes;
+    }
     public void mkdirs(String directory) throws IOException { Files.createDirectories(resolve(directory)); }
     public InputStream read(String path) throws IOException { return Files.newInputStream(resolve(path)); }
     public Upload upload(String path) throws IOException {
-        if (failArchiveUpload && path.contains("/upload-")) throw new IOException("Injected fixture archive upload failure");
+        if (failArchiveUpload && path.contains("/upload-")) {
+            failedUpload = path;
+            throw new IOException("Injected fixture archive upload failure");
+        }
         FileChannel channel = FileChannel.open(resolve(path), StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE);
         return new Upload() {
-            public OutputStream stream() { return Channels.newOutputStream(channel); }
+            public OutputStream stream() {
+                return new FilterOutputStream(Channels.newOutputStream(channel)) {
+                    @Override public void write(int b) throws IOException { write(new byte[] {(byte) b}, 0, 1); }
+                    @Override public void write(byte[] b, int offset, int length) throws IOException {
+                        out.write(b, offset, length);
+                        sent.addAndGet(length);
+                        if (path.contains("/objects/")) sentContents.addAndGet(length);
+                    }
+                };
+            }
             public void flush() throws IOException { channel.force(true); }
             public long size() throws IOException { return channel.size(); }
             public void close() throws IOException { channel.close(); }

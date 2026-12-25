@@ -28,7 +28,8 @@ public final class WorldVaultClient implements ClientModInitializer {
     private static final org.slf4j.Logger LOGGER = com.mojang.logging.LogUtils.getLogger();
     private static WorldVaultClient instance;
     private volatile SaveGuard saveGuard;
-    private final ExecutorService worker = Executors.newSingleThreadExecutor(r -> {
+    private final RegionIndex regions = new RegionIndex(FabricLoader.getInstance().getGameDir().resolve("worldvault/index"));
+    private final ThreadPoolExecutor worker = new ThreadPoolExecutor(1, 1, 0, TimeUnit.SECONDS, new LinkedBlockingQueue<>(), r -> {
         Thread thread = new Thread(r, "WorldVault transfers"); thread.setDaemon(true); return thread;
     });
     private volatile SmbEndpoint endpoint;
@@ -381,7 +382,7 @@ public final class WorldVaultClient implements ClientModInitializer {
                     if (saveGuard().guarded(world.directory())) throw new IOException("World closure was not confirmed. Reopen and cleanly save the local world before backing up.");
                     try (var local = WorldLocks.open(world.directory())) {
                         if (!matches(expected)) throw new IOException("Backup preference changed");
-                        upload(world.directory(), local.world(), local::close, true);
+                        upload(world.directory(), local.world(), regions::scanClosed, local::close, true);
                     }
                 } else {
                     var server = open.getKey();
@@ -395,7 +396,7 @@ public final class WorldVaultClient implements ClientModInitializer {
                         return state.activity.get();
                     }), () -> server.isRunning() && server.getThread().isAlive() && !state.closed, java.time.Duration.ofMillis(250));
                     if (!matches(expected)) throw new IOException("Backup preference changed");
-                    upload(world.directory(), state.world, () -> {
+                    upload(world.directory(), state.world, regions::scanPaused, () -> {
                         if (!safePaused(server, state) || state.activity.get() != activity) throw new WorldResumed();
                     }, false);
                 }
@@ -525,7 +526,7 @@ public final class WorldVaultClient implements ClientModInitializer {
                     throw new IOException("Local world exists; disable backups in Local Worlds before deleting NAS data");
                 backup = preferences().toggle(world.directory(), endpoint.identity(), owner(), false);
             }
-            try (VaultStore store = openStore()) { coordinator(store).delete(backup); }
+            try (VaultStore store = openStore()) { coordinator(store, WorldArchive::scan).delete(backup); }
             return true;
         }, ok -> parent.reload());
     }
@@ -536,14 +537,14 @@ public final class WorldVaultClient implements ClientModInitializer {
         return current.call();
     }
 
-    private BackupCoordinator coordinator(VaultStore store) throws IOException {
+    private BackupCoordinator coordinator(VaultStore store, SessionManager.Scanner scanner) throws IOException {
         TransferProgress progress = (phase, bytes) -> {
             TaskScreen screen = transferScreen;
             if (screen != null) screen.progress(phase, bytes);
         };
         WorldArchive archive = new WorldArchive(progress);
         RevisionRepository repository = new RevisionRepository(store, archive, progress);
-        SessionManager sessions = new SessionManager(cache(), endpoint.identity(), repository, archive);
+        SessionManager sessions = new SessionManager(cache(), endpoint.identity(), repository, archive, scanner);
         return new BackupCoordinator(preferences(), repository, sessions, endpoint.identity(), owner(), FabricLoader.getInstance().getGameDir().resolve("worldvault/replaced"));
     }
 
@@ -562,7 +563,7 @@ public final class WorldVaultClient implements ClientModInitializer {
                 cache(), FabricLoader.getInstance().getGameDir().resolve("worldvault/replaced"), directory -> {
                     try (var local = WorldLocks.open(directory)) { }
                     catch (net.minecraft.util.path.SymlinkValidationException e) { throw new IOException("World contains an unsafe symbolic link", e); }
-                }, directory -> saveGuard().guarded(directory));
+                }, directory -> saveGuard().guarded(directory), regions::downloaded);
     }
 
     public void prepareOpen(Screen parent, String directory, Runnable play) { prepareOpen(parent, directory, play, SyncCoordinator.Action.CHECK); }
@@ -628,6 +629,13 @@ public final class WorldVaultClient implements ClientModInitializer {
 
     public void saveSessionStarted(String directory) {
         saveGuard().begin(directory);
+        regions.begin(MinecraftClient.getInstance().getLevelStorage().getSavesDirectory().resolve(directory));
+    }
+
+    /** Counted before and after each write, so a hash taken in between is never reused. */
+    public static void regionWritten(Path file) {
+        WorldVaultClient mod = instance;
+        if (mod != null) mod.regions.wrote(file);
     }
 
     public static void vanillaSaveFailed(Path path) {
@@ -662,16 +670,31 @@ public final class WorldVaultClient implements ClientModInitializer {
             return;
         }
         worker.execute(() -> {
+            boolean backedUp = false;
             try {
                 server.getThread().join();
                 if (!state.closed) state.guard.record(state.world);
                 if (!state.closed || !state.cleanFinish) throw new IOException("World closure was not confirmed. Reopen and cleanly save the local world before backing up.");
                 try (var local = WorldLocks.open(directory)) {
-                    upload(directory, local.world(), local::close, true);
+                    upload(directory, local.world(), regions::scanClosed, local::close, true);
                 }
+                backedUp = true;
             } catch (Exception e) { backupFailed(directory, e); }
             finally { saving.remove(server); backupCompleted(setting); }
+            if (backedUp) spotCheck(setting, state.world);
         });
+    }
+
+    /** The backup is already complete and reported, so nothing here may look like a failed backup. */
+    private void spotCheck(BackupPreferences.Setting setting, Path world) {
+        if (stopping || !matches(setting)) return;
+        SpotCheck check = new SpotCheck(FabricLoader.getInstance().getGameDir().resolve("worldvault/checks"), () -> stopping, () -> !worker.getQueue().isEmpty());
+        try (VaultStore store = openStore()) {
+            if (check.run(new RevisionRepository(store, new WorldArchive()), setting.worldId(), world) == 0) return;
+            MinecraftClient client = MinecraftClient.getInstance();
+            client.execute(() -> client.getToastManager().add(SystemToast.create(client, SystemToast.Type.WORLD_BACKUP,
+                    Text.translatable("worldvault.nas_damaged"), Text.translatable("worldvault.nas_damaged_hint", setting.directory()))));
+        } catch (Exception e) { LOGGER.info("WorldVault could not check the NAS backup of {}", setting.directory(), e); }
     }
 
     private void queueHeartbeats() {
@@ -728,7 +751,7 @@ public final class WorldVaultClient implements ClientModInitializer {
         var setting = endpoint == null || preferences == null ? null : preferences.find(directory, endpoint.identity(), owner()).orElse(null);
         worker.execute(() -> {
             try {
-                upload(directory, state.world, () -> {
+                upload(directory, state.world, regions::scanPaused, () -> {
                     if (state.failed()) throw new WorldSaveFailed();
                     if (state.activity.get() != activity) throw new WorldResumed();
                 }, false);
@@ -742,7 +765,8 @@ public final class WorldVaultClient implements ClientModInitializer {
         });
     }
 
-    private void upload(String directory, Path source, SessionManager.CaptureConfirmation captured, boolean release) throws Exception {
+    private void upload(String directory, Path source, SessionManager.Scanner scanner, SessionManager.CaptureConfirmation captured,
+                        boolean release) throws Exception {
         NbtCompound data = NbtIo.readCompressed(source.resolve("level.dat").toFile()).getCompound("Data");
         String name = data.getString("LevelName");
         String version = data.getCompound("Version").getString("Name");
@@ -751,7 +775,12 @@ public final class WorldVaultClient implements ClientModInitializer {
             var setting = preferences().find(directory, endpoint.identity(), owner()).orElseThrow();
             SyncCoordinator sync = syncCoordinator(store);
             sync.heartbeat(setting, false);
-            coordinator(store).backup(directory, source, name, version, data.getInt("DataVersion"), captured, sync.keepAlive(setting));
+            try { coordinator(store, scanner).backup(directory, source, name, version, data.getInt("DataVersion"), captured, sync.keepAlive(setting)); }
+            catch (IOException e) {
+                // If a remembered hash was the problem, reading every file next time solves it.
+                if (!(e instanceof WorldResumed)) regions.forget(source);
+                throw e;
+            }
             syncCoordinator(store).heartbeat(preferences().find(directory, endpoint.identity(), owner()).orElseThrow(), release);
             manualBackups.computeIfPresent(setting.worldId(), (id, status) -> status.kind() == BackupStatus.Kind.BACKUP_FAILED ? null : status);
         }

@@ -22,6 +22,7 @@ import java.lang.reflect.Field;
 import java.nio.file.*;
 
 public final class LifecycleSmoke implements ClientModInitializer {
+    private static final String INTERRUPTED = "This upload is interrupted and sent again.";
     private int phase;
     private int ticks;
     private int reportedPhase = -1;
@@ -37,6 +38,11 @@ public final class LifecycleSmoke implements ClientModInitializer {
     private String endpoint;
     private long finalRevision = 2;
     private String cloudFingerprint;
+    private FixtureStore creationStore;
+    private java.util.Map<String, Long> storedBefore = java.util.Map.of();
+    private Path deletedBackup;
+    private Path repairable;
+    private Path unrepairable;
     private java.time.Instant initialHeartbeat;
     private java.util.UUID cloudWorldId;
     private BackupPreferences.Setting leftover;
@@ -63,6 +69,9 @@ public final class LifecycleSmoke implements ClientModInitializer {
     private boolean replacedSentinel;
     private boolean replacedBackupMoved;
     private volatile boolean quitScreenShown;
+    private java.util.Map<Object, Object> hashesBefore;
+    private Path editedRegion;
+    private long editedWrites;
 
     @Override public void onInitializeClient() {
         if (!Boolean.getBoolean("worldvault.smoke")) return;
@@ -105,6 +114,7 @@ public final class LifecycleSmoke implements ClientModInitializer {
             if (phase == 0 && client.currentScreen instanceof TitleScreen && client.getOverlay() == null) {
                 fixture = Files.createTempDirectory(FabricLoader.getInstance().getGameDir(), "settings-fixture-");
                 FixtureStore store = new FixtureStore(fixture.resolve("nas"));
+                creationStore = store;
                 WorldArchive archive = new WorldArchive();
                 repository = new RevisionRepository(store, archive);
                 var connection = new SmbEndpoint("fixture", "fixture", "", "fixture", "", false);
@@ -150,6 +160,11 @@ public final class LifecycleSmoke implements ClientModInitializer {
                 require(!preference().worldId().equals(leftover.worldId()), "Creation adopted the leftover history");
                 require(!localWorld.getFileName().toString().equals(lateRecord.directory()), "Creation did not recheck names immediately before creating its session");
                 require(preferences.find(lateRecord.directory(), lateRecord.endpoint(), lateRecord.owner()).orElseThrow().equals(lateRecord), "Creation changed the late record");
+                phase = 520;
+                // A region the player never goes near, so later pauses must not read it.
+                localServer.execute(() -> { localServer.getOverworld().getChunk(200, 200); blockPlaced = true; });
+            } else if (phase == 520 && blockPlaced && distantRegionSaved()) {
+                blockPlaced = false;
                 phase = 53;
                 client.setScreen(new GameMenuScreen(true));
             } else if (phase == 53 && preference().revision() == 1 && !((java.util.concurrent.atomic.AtomicBoolean) get(mod, "pauseSnapshotQueued")).get()) {
@@ -157,6 +172,10 @@ public final class LifecycleSmoke implements ClientModInitializer {
                 try (var lease = repository.lock(preference().worldId())) {
                     require(repository.readCheckout(preference().worldId(), lease) != null, "First snapshot did not write a checkout");
                 }
+                verifyPausedBackup(1);
+                verifySent(1);
+                hashesBefore = regionHashes(mod);
+                require(hashesBefore.containsKey(localWorld.resolve("region/r.6.6.mca")), "The first pause did not remember the distant region");
                 phase = 531;
                 client.setScreen(new WorldBackupScreen(new GameMenuScreen(true)));
             } else if (phase == 531 && client.currentScreen instanceof WorldBackupScreen screen) {
@@ -193,12 +212,47 @@ public final class LifecycleSmoke implements ClientModInitializer {
                 phase = 532;
             } else if (phase == 532 && mod.manualStatus(manualWorld) == null && preference().revision() == 2) {
                 require(playing(client) && repository.latest(preference().worldId()) == 2, "Paused manual backup must publish once without closing");
+                verifyPausedBackup(2);
+                verifySent(2);
+                verifyReuse(mod);
                 client.setScreen(null);
                 require(!mod.canBackupNow(manualWorld), "Active play must disable manual backup");
+                var edited = localServer.getOverworld().getSpawnPos();
+                editedRegion = localWorld.resolve("region/r." + (edited.getX() >> 9) + "." + (edited.getZ() >> 9) + ".mca");
+                editedWrites = regionWrites(mod);
+                localServer.execute(() -> {
+                    var world = localServer.getOverworld();
+                    var state = net.minecraft.block.Blocks.DIAMOND_BLOCK.getDefaultState();
+                    blockPlaced = world.setBlockState(edited, state) || world.getBlockState(edited).equals(state);
+                });
+                phase = 533; ticks = 0;
+            } else if (phase == 533 && blockPlaced) {
+                if (++ticks < 20) return;
+                blockPlaced = false;
+                phase = 534;
+                client.setScreen(new GameMenuScreen(true));
+            } else if (phase == 534 && preference().revision() == 3 && !((java.util.concurrent.atomic.AtomicBoolean) get(mod, "pauseSnapshotQueued")).get()) {
+                require(regionWrites(mod) > editedWrites, "Saving an edited chunk was not counted as a write to " + editedRegion);
+                require(regionHashes(mod).get(editedRegion) != hashesBefore.get(editedRegion), "The edited region was not read again");
+                verifyPausedBackup(3);
+                verifySent(3);
+                verifyReuse(mod);
+                require(!Files.exists(savedIndex()), "An open world must not have a saved index");
+                // Quitting keeps the icon, but replaces level.dat_old, so only revision 3 still needs that content.
+                repairable = damageStored(localWorld.resolve("icon.png"));
+                unrepairable = damageStored(localWorld.resolve("level.dat_old"));
+                client.setScreen(null);
                 phase = 54;
                 quit(client);
-            } else if (phase == 54 && !localServer.getThread().isAlive() && ((java.util.Map<?, ?>) get(mod, "saving")).isEmpty()) {
-                require(preference().revision() == 3, "Cloud creation did not upload on close");
+            } else if (phase == 54 && quitFinished(mod)) {
+                require(preference().revision() == 4, "Cloud creation did not upload on close");
+                require(Files.isRegularFile(savedIndex()), "Save & Quit did not save the index");
+                phase = 541; ticks = 0;
+            } else if (phase == 541) {
+                // The toast is added on the next frame and then slides in.
+                if (++ticks < 40) return;
+                verifySpotCheck(client);
+                screenshot(client, "worldvault-nas-damaged.png");
                 require(new BackupPreferences(preferenceFile).find(leftover.directory(), leftover.endpoint(), leftover.owner()).orElseThrow().equals(leftover), "Uploading changed the leftover record");
                 FixtureStore store = new FixtureStore(fixture.resolve("main-nas"));
                 manualStore = store;
@@ -319,7 +373,7 @@ public final class LifecycleSmoke implements ClientModInitializer {
                 client.setScreen(null);
                 phase = 12;
                 quit(client);
-            } else if (phase == 12 && !localServer.getThread().isAlive() && ((java.util.Map<?, ?>) get(mod, "saving")).isEmpty()) {
+            } else if (phase == 12 && quitFinished(mod)) {
                 require(client.currentScreen instanceof TitleScreen, "Background backup must not replace the title screen");
                 var setting = preference();
                 try (var lease = repository.lock(setting.worldId())) { require(repository.readCheckout(setting.worldId(), lease) == null, "Checkout marker must be cleared after Save & Quit"); }
@@ -334,7 +388,7 @@ public final class LifecycleSmoke implements ClientModInitializer {
                     }
                 }
                 phase = 30;
-                mod.task(new TitleScreen(), "worldvault.syncing", () -> { publishCloud(3, "cloud three"); return true; }, ok -> client.setScreen(new SelectWorldScreen(new TitleScreen())));
+                mod.task(new TitleScreen(), "worldvault.syncing", () -> { publishOldCloud(3, "cloud three"); return true; }, ok -> client.setScreen(new SelectWorldScreen(new TitleScreen())));
             } else if (phase == 30 && client.currentScreen instanceof SelectWorldScreen screen) {
                 if (!openFromList(screen)) return;
                 phase = 31; ticks = 0;
@@ -342,9 +396,13 @@ public final class LifecycleSmoke implements ClientModInitializer {
                 if (++ticks < 20) return;
                 require(Files.readString(localWorld.resolve("cloud-proof.txt")).equals("cloud three"), "Opening from Singleplayer did not download N+1");
                 require(preference().fingerprint().equals(cloudFingerprint), "Downloaded content differs from cloud revision");
+                require(!regionHashes(mod).isEmpty() && !Files.exists(savedIndex()), "The downloaded world's index was not loaded and removed");
                 localServer = client.getServer(); phase = 32; quit(client);
-            } else if (phase == 32 && !localServer.getThread().isAlive() && ((java.util.Map<?, ?>) get(mod, "saving")).isEmpty()) {
+            } else if (phase == 32 && quitFinished(mod)) {
                 require(preference().revision() == 4, "Cloud world did not upload after playing");
+                require(storedFormat(2) == 0 && storedFormat(3) == 1 && storedFormat(4) == 2, "Playing a 0.1.1 backup must keep it and add an incremental one");
+                require(restore(3).equals(cloudFingerprint), "The 0.1.1 backup no longer restores beside an incremental one");
+                require(restore(4).equals(new WorldArchive().fingerprint(localWorld)), "The incremental backup after a 0.1.1 one differs from the local world");
                 phase = 33;
                 mod.task(new TitleScreen(), "worldvault.syncing", () -> {
                     publishCloud(5, "cloud five");
@@ -368,7 +426,7 @@ public final class LifecycleSmoke implements ClientModInitializer {
                         .findFirst().orElseThrow();
                 require(Files.readString(localWorld.getParent().resolve(copied.directory()).resolve("offline-progress.txt")).equals("keep this progress"), "Keep both lost local progress");
                 localServer = client.getServer(); phase = 36; quit(client);
-            } else if (phase == 36 && !localServer.getThread().isAlive() && ((java.util.Map<?, ?>) get(mod, "saving")).isEmpty()) {
+            } else if (phase == 36 && quitFinished(mod)) {
                 finalRevision = 6;
                 require(preference().revision() == finalRevision, "Keep both world did not upload after play");
                 cloudWorldId = preference().worldId();
@@ -445,6 +503,7 @@ public final class LifecycleSmoke implements ClientModInitializer {
                 if (witnessStatus == null || witnessStatus.kind() == BackupStatus.Kind.CHECKING
                         || targetStatus == null || targetStatus.kind() == BackupStatus.Kind.CHECKING) return;
                 require(witnessStatus.kind() == BackupStatus.Kind.NO_BACKUP, "Second enabled row must have a settled checked status");
+                Files.writeString(localWorld.resolve("interrupted-upload.txt"), INTERRUPTED);
                 manualStore.failArchiveUpload = true;
                 mod.backupNow(manualWorld);
                 screen.tick();
@@ -458,11 +517,19 @@ public final class LifecycleSmoke implements ClientModInitializer {
                 var sessions = new SessionManager(FabricLoader.getInstance().getGameDir().resolve("worldvault/sessions"), endpoint, repository, new WorldArchive());
                 require(sessions.pending().stream().anyMatch(record -> record.revision().worldId().equals(preference().worldId()) && record.state() == SessionRecord.State.PUBLISHING), "Failed manual upload must preserve pending snapshot");
                 require(Files.isRegularFile(localWorld.resolve("level.dat")), "Failed manual upload lost local world");
+                require(manualStore.failedUpload.contains("/objects/"), "The injected failure must hit the changed file");
                 manualStore.failArchiveUpload = false;
+                manualStore.sent.set(0);
+                manualStore.sentContents.set(0);
                 mod.backupNow(manualWorld);
                 phase = 432;
             } else if (phase == 432 && mod.manualStatus(manualWorld) == null && preference().revision() == finalRevision + 2) {
                 finalRevision += 2;
+                // The waiting snapshot and a fresh backup were published. Only one small file had changed.
+                long sent = manualStore.sent.get();
+                System.out.println("WorldVault two closed backups sent " + sent + " bytes for a world of " + worldSize() + " bytes");
+                require(manualStore.sentContents.get() == INTERRUPTED.length() && sent < 100_000, "A closed world with one changed file sent " + sent + " bytes");
+                require(restore(finalRevision).equals(new WorldArchive().fingerprint(localWorld)), "The backup after an interrupted upload differs from the local world");
                 require(client.currentScreen instanceof WorldBackupScreen, "Manual backup must leave Manage Worlds in place");
                 focusWorld((WorldBackupScreen) client.currentScreen, mod);
                 ticks = 0;
@@ -574,10 +641,13 @@ public final class LifecycleSmoke implements ClientModInitializer {
                 focusWorld(screen, mod);
                 findButton(screen, "worldvault.delete_backup").onPress();
             } else if (phase == 19 && client.currentScreen instanceof ConfirmScreen screen) {
+                deletedBackup = fixture.resolve("main-nas/WorldVault/" + preference().worldId());
+                require(Files.isDirectory(deletedBackup.resolve("objects")), "The backup to delete must have stored files");
                 phase = 20;
                 findButton(screen, "gui.yes").onPress();
             } else if (phase == 20 && client.currentScreen instanceof WorldBackupScreen screen && preference().revision() == 0) {
                 require(repository.list().isEmpty(), "NAS backup deletion failed");
+                require(!Files.exists(deletedBackup), "Delete from NAS left files behind");
                 require(Files.isRegularFile(localWorld.resolve("level.dat")), "Deleting backup removed the local world");
                 require(findButton(screen, "worldvault.delete_backup") == null, "Deleted backup must not offer deletion");
                 preferences.toggle(preference().directory(), endpoint, WorldVaultClient.owner(), true);
@@ -614,7 +684,7 @@ public final class LifecycleSmoke implements ClientModInitializer {
                 require(Files.exists(marker(preference().directory())), "Early level failure marker disappeared");
                 phase = 82;
                 quit(client);
-            } else if (phase == 82 && !localServer.getThread().isAlive() && ((java.util.Map<?, ?>) get(mod, "saving")).isEmpty()) {
+            } else if (phase == 82 && quitFinished(mod)) {
                 require(preference().revision() == 0 && repository.latest(preference().worldId()) == 0, "Early level failure must not publish on Save & Quit");
                 try (var lease = repository.lock(preference().worldId())) {
                     require(repository.readCheckout(preference().worldId(), lease) != null, "Early level failure must keep the checkout after quit");
@@ -629,7 +699,7 @@ public final class LifecycleSmoke implements ClientModInitializer {
                 playerId = client.player.getUuidAsString();
                 phase = 84;
                 quit(client);
-            } else if (phase == 84 && !localServer.getThread().isAlive() && ((java.util.Map<?, ?>) get(mod, "saving")).isEmpty()) {
+            } else if (phase == 84 && quitFinished(mod)) {
                 require(preference().revision() == 1 && repository.latest(preference().worldId()) == 1, "One clean session must clear the early failure and upload");
                 require(!Files.exists(marker(preference().directory())), "Clean session must remove the failure marker");
                 try (var lease = repository.lock(preference().worldId())) {
@@ -686,7 +756,7 @@ public final class LifecycleSmoke implements ClientModInitializer {
                 workerRelease.countDown();
                 phase = 90;
                 ticks = 0;
-            } else if (phase == 90 && !localServer.getThread().isAlive() && ((java.util.Map<?, ?>) get(mod, "saving")).isEmpty()) {
+            } else if (phase == 90 && quitFinished(mod)) {
                 require(preference().revision() == 2 && repository.latest(preference().worldId()) == 2, "Held clean quit must upload despite the second world's failure");
                 require(!Files.exists(marker(preference().directory())), "Held clean quit must not create a first-world marker");
                 try (var lease = repository.lock(preference().worldId())) {
@@ -715,7 +785,7 @@ public final class LifecycleSmoke implements ClientModInitializer {
                 }
                 phase = 93;
                 quit(client);
-            } else if (phase == 93 && !localServer.getThread().isAlive() && ((java.util.Map<?, ?>) get(mod, "saving")).isEmpty()) {
+            } else if (phase == 93 && quitFinished(mod)) {
                 require(preference().revision() == 2 && repository.latest(preference().worldId()) == 2, "Player-data replacement failure must not publish on Save & Quit");
                 require(Files.exists(marker(preference().directory())), "Player-data failure marker must persist after quit");
                 try (var lease = repository.lock(preference().worldId())) {
@@ -742,7 +812,7 @@ public final class LifecycleSmoke implements ClientModInitializer {
                 localServer = client.getServer();
                 phase = 96;
                 quit(client);
-            } else if (phase == 96 && !localServer.getThread().isAlive() && ((java.util.Map<?, ?>) get(mod, "saving")).isEmpty()) {
+            } else if (phase == 96 && quitFinished(mod)) {
                 require(preference().revision() == 3 && repository.latest(preference().worldId()) == 3, "Clean session after a failed quit must upload");
                 System.out.println("WorldVault smoke: clean session cleared the guard");
                 require(!Files.exists(marker(preference().directory())), "Clean session must remove the marker");
@@ -784,7 +854,7 @@ public final class LifecycleSmoke implements ClientModInitializer {
                 dev.worldvault.smoke.ChunkSaveFault.fail = false;
                 phase = 983;
                 quit(client);
-            } else if (phase == 983 && !localServer.getThread().isAlive() && ((java.util.Map<?, ?>) get(mod, "saving")).isEmpty()) {
+            } else if (phase == 983 && quitFinished(mod)) {
                 require(preference().revision() == 4 && repository.latest(preference().worldId()) == 4, "Chunk serialization failure must not publish on Save & Quit");
                 require(Files.exists(marker(preference().directory())), "Chunk failure marker must persist after quit");
                 try (var lease = repository.lock(preference().worldId())) {
@@ -798,7 +868,7 @@ public final class LifecycleSmoke implements ClientModInitializer {
                 localServer = client.getServer();
                 phase = 985;
                 quit(client);
-            } else if (phase == 985 && !localServer.getThread().isAlive() && ((java.util.Map<?, ?>) get(mod, "saving")).isEmpty()) {
+            } else if (phase == 985 && quitFinished(mod)) {
                 require(preference().revision() == 5 && repository.latest(preference().worldId()) == 5, "Clean session after a chunk failure must upload");
                 require(!Files.exists(marker(preference().directory())), "Clean session must remove the chunk failure marker");
                 try (var lease = repository.lock(preference().worldId())) {
@@ -818,7 +888,7 @@ public final class LifecycleSmoke implements ClientModInitializer {
                 require(Files.exists(marker(preference().directory())), "Guarded open must keep the save-failure marker");
                 phase = 991;
                 quit(client);
-            } else if (phase == 991 && !localServer.getThread().isAlive() && ((java.util.Map<?, ?>) get(mod, "saving")).isEmpty()) {
+            } else if (phase == 991 && quitFinished(mod)) {
                 require(preference().revision() == 7 && repository.latest(preference().worldId()) == 7, "Clean quit must retry the held pending snapshot and publish current progress");
                 require(!Files.exists(marker(preference().directory())), "Clean quit must clear the guard");
                 require(new SessionManager(FabricLoader.getInstance().getGameDir().resolve("worldvault/sessions"), endpoint, repository, new WorldArchive()).pending().isEmpty(), "Clean quit must publish the held pending snapshot");
@@ -886,7 +956,7 @@ public final class LifecycleSmoke implements ClientModInitializer {
                 phase = 9980;
                 ((java.util.concurrent.ExecutorService) get(mod, "worker")).execute(() -> client.execute(() -> phase = 9981));
             } else if (phase == 9981 && client.currentScreen == selectScreen) {
-                publishCloudNamed(9, "renamed cloud", "Renamed World");
+                publishCloud(9, "renamed cloud", "Renamed World");
                 @SuppressWarnings("unchecked")
                 java.util.Map<java.util.UUID, BackupStatus.Result> statuses = (java.util.Map<java.util.UUID, BackupStatus.Result>) get(mod, "checkedStatuses");
                 statuses.clear();
@@ -1078,34 +1148,54 @@ public final class LifecycleSmoke implements ClientModInitializer {
         return false;
     }
 
-    private void publishCloudNamed(long number, String proof, String displayName) throws Exception {
-        var setting = preference();
+    /** Another device downloads the latest backup, changes it, and backs it up as WorldVault does now. */
+    private void publishCloud(long number, String proof) throws Exception { publishCloud(number, proof, null); }
+    private void publishCloud(long number, String proof, String displayName) throws Exception {
+        Path source = cloudSource(number, proof, displayName);
+        var sessions = new SessionManager(fixture.resolve("other-device"), endpoint, repository, new WorldArchive());
+        try (var active = sessions.backupWorld(source, cloudRevision(number, displayName))) {
+            active.publish();
+            cloudFingerprint = active.fingerprint();
+        }
+        require(storedFormat(number) == 2, "The other device must store an incremental backup");
+    }
+    /** The same from a device that still runs 0.1.1, which stores the whole world in one archive. */
+    private void publishOldCloud(long number, String proof) throws Exception {
+        Path source = cloudSource(number, proof, null), captured = fixture.resolve("cloud-" + number + ".wva");
+        Revision next = cloudRevision(number, null);
+        try (var out = Files.newOutputStream(captured)) { cloudFingerprint = new WorldArchive().capture(source, next, out); }
+        try (var lease = repository.lock(next.worldId())) { repository.publish(captured, next, number - 1, lease); }
+        require(storedFormat(number) == 1, "The 0.1.1 device must store a full archive");
+    }
+    private Path cloudSource(long number, String proof, String displayName) throws Exception {
         Path source = fixture.resolve("cloud-source-" + number);
         WorldArchive.deleteTree(source);
-        try (var lease = repository.lock(setting.worldId())) { repository.download(setting.worldId(), number - 1, source, lease); }
-        NbtCompound root = NbtIo.readCompressed(source.resolve("level.dat").toFile());
-        root.getCompound("Data").putString("LevelName", displayName);
-        NbtIo.writeCompressed(root, source.resolve("level.dat").toFile());
+        try (var lease = repository.lock(preference().worldId())) { repository.download(preference().worldId(), number - 1, source, lease); }
+        if (displayName != null) {
+            NbtCompound root = NbtIo.readCompressed(source.resolve("level.dat").toFile());
+            root.getCompound("Data").putString("LevelName", displayName);
+            NbtIo.writeCompressed(root, source.resolve("level.dat").toFile());
+        }
         Files.writeString(source.resolve("cloud-proof.txt"), proof);
-        Path captured = fixture.resolve("cloud-" + number + ".wva");
-        Revision previous = repository.inspect(setting.worldId(), number - 1);
-        Revision next = new Revision(previous.worldId(), number, displayName, previous.minecraftVersion(), previous.dataVersion(), previous.owner());
-        try (var out = Files.newOutputStream(captured)) { cloudFingerprint = new WorldArchive().capture(source, next, out); }
-        try (var lease = repository.lock(setting.worldId())) { repository.publish(captured, next, number - 1, lease); }
+        return source;
     }
-
-    private void publishCloud(long number, String proof) throws Exception {
-        var setting = preference();
-        Path source = fixture.resolve("cloud-source-" + number);
-        WorldArchive.deleteTree(source);
-        try (var lease = repository.lock(setting.worldId())) { repository.download(setting.worldId(), number - 1, source, lease); }
-        Files.writeString(source.resolve("cloud-proof.txt"), proof);
-        Path captured = fixture.resolve("cloud-" + number + ".wva");
-        Revision previous = repository.inspect(setting.worldId(), number - 1);
-        Revision next = previous.next();
-        try (var out = Files.newOutputStream(captured)) { cloudFingerprint = new WorldArchive().capture(source, next, out); }
-        try (var lease = repository.lock(setting.worldId())) { repository.publish(captured, next, number - 1, lease); }
+    private Revision cloudRevision(long number, String displayName) throws Exception {
+        Revision previous = repository.inspect(preference().worldId(), number - 1);
+        return displayName == null ? previous.next()
+                : new Revision(previous.worldId(), number, displayName, previous.minecraftVersion(), previous.dataVersion(), previous.owner());
     }
+    /** 1 for a full archive, 2 for an incremental backup, 0 if the NAS no longer has the revision. */
+    private int storedFormat(long number) throws java.io.IOException {
+        Path stored = fixture.resolve("main-nas/WorldVault/" + preference().worldId() + "/" + String.format("%020d", number) + ".wva");
+        if (!Files.exists(stored)) return 0;
+        try (var in = new java.io.DataInputStream(new java.util.zip.GZIPInputStream(Files.newInputStream(stored)))) { return in.readInt() - 0x57564130; }
+    }
+    private String restore(long number) throws Exception {
+        Path restored = fixture.resolve("restored-" + preference().worldId() + "-" + number);
+        try (var lease = repository.lock(preference().worldId())) { repository.download(preference().worldId(), number, restored, lease); }
+        return new WorldArchive().fingerprint(restored);
+    }
+    private long worldSize() throws java.io.IOException { return new WorldArchive().scan(localWorld).stream().mapToLong(WorldManifest.Entry::size).sum(); }
 
     private static void assertDonePosition(OptionsScreen screen) {
         var done = findButton(screen, "gui.done");
@@ -1131,6 +1221,82 @@ public final class LifecycleSmoke implements ClientModInitializer {
         screen.children().stream().filter(ButtonWidget.class::isInstance).map(ButtonWidget.class::cast)
                 .filter(button -> button.getY() == row && button.getMessage().equals(Text.translatable(key)))
                 .findFirst().orElseThrow().onPress();
+    }
+
+    /** While the world is paused or closed, the published revision must be exactly what a full read of it gives. */
+    private void verifyPausedBackup(long revision) throws Exception {
+        String expected = new WorldArchive().fingerprint(localWorld);
+        require(preference().fingerprint().equals(expected), "Backup " + revision + " differs from the local world");
+        require(restore(revision).equals(expected), "Published backup " + revision + " differs from the local world");
+    }
+    /** A pause must send every content the NAS did not have yet exactly once, and besides that only its small list of files. */
+    private void verifySent(long revision) throws java.io.IOException {
+        var stored = creationStore.sizes("WorldVault/" + preference().worldId() + "/objects");
+        long added = stored.entrySet().stream().filter(file -> !storedBefore.containsKey(file.getKey())).mapToLong(java.util.Map.Entry::getValue).sum();
+        long contents = creationStore.sentContents.getAndSet(0), other = creationStore.sent.getAndSet(0) - contents;
+        System.out.println("WorldVault pause backup " + revision + " sent " + contents + " + " + other + " bytes for a world of " + worldSize() + " bytes");
+        require(contents == added, "Pause backup " + revision + " sent " + contents + " bytes of world files, but only " + added + " were new");
+        require(other < 100_000, "Pause backup " + revision + " sent " + other + " bytes besides world files");
+        storedBefore = stored;
+    }
+    /** Flips the first byte of what the NAS stores for a file of the paused world, as a failing disk would. */
+    private Path damageStored(Path file) throws Exception {
+        byte[] data = Files.readAllBytes(file);
+        String hash = java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256").digest(data));
+        Path stored;
+        try (var paths = Files.walk(fixture.resolve("nas"))) { stored = paths.filter(path -> path.endsWith(hash)).findFirst().orElseThrow(); }
+        data[0] ^= 1;
+        Files.write(stored, data);
+        return stored;
+    }
+    /** The world is closed and backed up, and the check of its NAS files that follows has released the world again. */
+    private boolean quitFinished(WorldVaultClient mod) throws ReflectiveOperationException {
+        var worker = (java.util.concurrent.ThreadPoolExecutor) get(mod, "worker");
+        return !localServer.getThread().isAlive() && ((java.util.Map<?, ?>) get(mod, "saving")).isEmpty()
+                && worker.getActiveCount() == 0 && worker.getQueue().isEmpty();
+    }
+    private void verifySpotCheck(MinecraftClient client) throws Exception {
+        String hash = java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256").digest(Files.readAllBytes(repairable)));
+        require(repairable.endsWith(hash), "Save & Quit did not repair a damaged NAS file");
+        require(!Files.exists(unrepairable) && Files.isRegularFile(unrepairable.resolveSibling(unrepairable.getFileName() + ".damaged")), "A NAS file that cannot be repaired was not set aside");
+        require(client.getToastManager().getToast(net.minecraft.client.toast.SystemToast.class, net.minecraft.client.toast.SystemToast.Type.WORLD_BACKUP) != null, "A NAS file that cannot be repaired was not reported");
+        verifyPausedBackup(4);
+    }
+    /** The game unloads and saves the 400 chunks it made for the distant one a little later. After that it leaves the region alone. */
+    private boolean distantRegionSaved() throws java.io.IOException {
+        Path region = localWorld.resolve("region/r.6.6.mca");
+        if (!Files.exists(region)) return false;
+        java.nio.ByteBuffer header = java.nio.ByteBuffer.allocate(4096);
+        try (var channel = java.nio.channels.FileChannel.open(region)) { while (header.hasRemaining() && channel.read(header) >= 0) { } }
+        int chunks = 0;
+        for (header.flip(); header.remaining() >= 4; ) if (header.getInt() != 0) chunks++;
+        return chunks >= 400;
+    }
+    private Path savedIndex() {
+        return FabricLoader.getInstance().getGameDir().resolve("worldvault/index").resolve(localWorld.getFileName().toString());
+    }
+    /** A hash that was reused is still the same object, so an equal stamp on another object means a needless read. */
+    private void verifyReuse(WorldVaultClient mod) throws ReflectiveOperationException {
+        var hashes = regionHashes(mod);
+        int reused = 0;
+        for (var hash : hashes.entrySet()) {
+            Object before = hashesBefore.get(hash.getKey());
+            if (hash.getValue() == before) reused++;
+            else require(before == null || !get(before, "stamp").equals(get(hash.getValue(), "stamp")), "An unchanged region was read again: " + hash.getKey());
+        }
+        Path distant = localWorld.resolve("region/r.6.6.mca");
+        require(hashes.get(distant) == hashesBefore.get(distant), "The distant region was read again");
+        System.out.println("WorldVault reused " + reused + " of " + hashes.size() + " region hashes in " + localWorld.getFileName());
+        hashesBefore = hashes;
+    }
+    private java.util.Map<Object, Object> regionHashes(WorldVaultClient mod) throws ReflectiveOperationException {
+        var hashes = new java.util.HashMap<Object, Object>((java.util.Map<?, ?>) get(get(mod, "regions"), "known"));
+        hashes.keySet().removeIf(file -> !((Path) file).startsWith(localWorld));
+        return hashes;
+    }
+    private long regionWrites(WorldVaultClient mod) throws ReflectiveOperationException {
+        Object writes = ((java.util.Map<?, ?>) get(get(mod, "regions"), "writes")).get(editedRegion);
+        return writes == null ? 0 : (Long) writes;
     }
 
     private BackupPreferences.Setting preference() {

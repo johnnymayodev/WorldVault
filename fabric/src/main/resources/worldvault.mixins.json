@@ -15,6 +15,7 @@
     "LevelSessionMixin",
     "LevelStorageMixin",
     "StorageIoWorkerMixin",
+    "RegionBasedStorageMixin",
     "ThreadedAnvilChunkStorageMixin",
     "WorldSaveHandlerMixin",
     "PersistentStateMixin",

@@ -4,7 +4,8 @@ WorldVault copies the worlds you choose to an SMB share on your NAS or server, s
 
 ## What it does
 
-- Backs up enabled worlds automatically when you pause and after Save & Quit.
+- Backs up enabled worlds automatically when you pause and after Save & Quit, uploading only the files that changed.
+- Re-checks some of the backup on your NAS after each Save & Quit and repairs damaged files.
 - Downloads a newer backup when you open a world if the local copy is unchanged.
 - Asks before replacing anything if the copies differ: Keep both / Use cloud / Cancel.
 - Tells you if a world is open on another computer, with Take over / Cancel.
@@ -20,6 +21,7 @@ WorldVault copies the worlds you choose to an SMB share on your NAS or server, s
 
 This is an alpha build. Back up your `saves/` folder first.
 
+- **Update WorldVault on every computer that shares a world.** 0.1.1 and older can't open backups made by newer versions. They show an error and leave the backup alone. Your existing backups keep working, and the first backup after updating uploads the whole world once.
 - If Minecraft reports a save error, that world stops uploading, even after a restart, until you open it and quit cleanly once.
 - Use the same Minecraft version and modpack on every computer, and the same Minecraft account.
 - The mod only connects to the SMB share you set up. It has no telemetry.

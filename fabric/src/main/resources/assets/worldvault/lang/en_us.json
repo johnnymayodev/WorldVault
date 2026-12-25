@@ -56,6 +56,8 @@
   "worldvault.sync_cloud_failed": "Syncing did not finish: %s Local worlds and pending sessions have been preserved.",
   "worldvault.finishing": "Finishing Cloud Backup",
   "worldvault.quit_now": "Quit without finishing",
+  "worldvault.nas_damaged": "Damaged NAS backup file",
+  "worldvault.nas_damaged_hint": "WorldVault couldn't repair a file in the backup of %s. The world on this computer is fine. Check the NAS for disk errors.",
   "worldvault.unreadable_session": "A saved session can't be read",
   "worldvault.unreadable_session_hint": "Kept in worldvault/sessions/%s. It needs manual recovery.",
   "worldvault.in_use": "Cloud world in use",

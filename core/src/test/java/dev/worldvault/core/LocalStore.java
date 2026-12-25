@@ -14,6 +14,7 @@ final class LocalStore implements VaultStore {
     boolean uncertainRename;
     boolean failRead;
     int failRenames;
+    final List<String> reads = new ArrayList<>();
 
     LocalStore(Path root) throws IOException { this.root = root; Files.createDirectories(root); }
     private Path resolve(String path) { return root.resolve(VaultStore.path(path)); }
@@ -21,8 +22,14 @@ final class LocalStore implements VaultStore {
         if (failList) throw new IOException("Fixture access denied");
         try (var paths = Files.list(resolve(directory))) { return paths.map(p -> p.getFileName().toString()).toList(); }
     }
+    @Override public Map<String, Long> sizes(String directory) throws IOException {
+        Map<String, Long> sizes = new HashMap<>();
+        for (String name : list(directory)) sizes.put(name, Files.size(resolve(directory).resolve(name)));
+        return sizes;
+    }
     @Override public void mkdirs(String directory) throws IOException { Files.createDirectories(resolve(directory)); }
     @Override public InputStream read(String path) throws IOException {
+        reads.add(path);
         if (failRead && path.endsWith(".wva")) throw new IOException("NAS read failed");
         return Files.newInputStream(resolve(path));
     }

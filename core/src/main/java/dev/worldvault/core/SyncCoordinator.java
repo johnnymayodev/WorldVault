@@ -4,6 +4,7 @@ import java.io.*;
 import java.nio.file.*;
 import java.time.*;
 import java.util.*;
+import java.util.function.BiConsumer;
 import java.util.function.Predicate;
 
 public final class SyncCoordinator {
@@ -37,35 +38,40 @@ public final class SyncCoordinator {
     private final Move move;
     private final LocalCheck localCheck;
     private final Predicate<String> guarded;
+    private final BiConsumer<Path, List<WorldManifest.Entry>> downloaded;
 
     public SyncCoordinator(BackupPreferences preferences, RevisionRepository repository, SessionManager sessions, WorldArchive archive,
                            String endpoint, UUID owner, String version, int dataVersion, DeviceIdentity device, Clock clock,
                            Path cache, Path replaced, LocalCheck localCheck) {
         this(preferences, repository, sessions, archive, endpoint, owner, version, dataVersion, device, clock, cache, replaced,
-                localCheck, directory -> false);
+                localCheck, directory -> false, (world, files) -> { });
     }
 
+    /** {@code downloaded} is told what each installed cloud copy contains, while its world is still closed. */
     public SyncCoordinator(BackupPreferences preferences, RevisionRepository repository, SessionManager sessions, WorldArchive archive,
                            String endpoint, UUID owner, String version, int dataVersion, DeviceIdentity device, Clock clock,
-                           Path cache, Path replaced, LocalCheck localCheck, Predicate<String> guarded) {
+                           Path cache, Path replaced, LocalCheck localCheck, Predicate<String> guarded,
+                           BiConsumer<Path, List<WorldManifest.Entry>> downloaded) {
         this(preferences, repository, sessions, archive, endpoint, owner, version, dataVersion, device, clock, cache, replaced,
-                localCheck, (source, target) -> Files.move(source, target), guarded);
+                localCheck, (source, target) -> Files.move(source, target), guarded, downloaded);
     }
 
     SyncCoordinator(BackupPreferences preferences, RevisionRepository repository, SessionManager sessions, WorldArchive archive,
                     String endpoint, UUID owner, String version, int dataVersion, DeviceIdentity device, Clock clock,
                     Path cache, Path replaced, LocalCheck localCheck, Move move) {
         this(preferences, repository, sessions, archive, endpoint, owner, version, dataVersion, device, clock, cache, replaced,
-                localCheck, move, directory -> false);
+                localCheck, move, directory -> false, (world, files) -> { });
     }
 
     SyncCoordinator(BackupPreferences preferences, RevisionRepository repository, SessionManager sessions, WorldArchive archive,
                     String endpoint, UUID owner, String version, int dataVersion, DeviceIdentity device, Clock clock,
-                    Path cache, Path replaced, LocalCheck localCheck, Move move, Predicate<String> guarded) {
+                    Path cache, Path replaced, LocalCheck localCheck, Move move, Predicate<String> guarded,
+                    BiConsumer<Path, List<WorldManifest.Entry>> downloaded) {
         this.preferences = preferences; this.repository = repository; this.sessions = sessions; this.archive = archive;
         this.endpoint = endpoint; this.owner = owner; this.version = version; this.dataVersion = dataVersion;
         this.device = device; this.clock = clock; this.cache = cache; this.replaced = replaced; this.localCheck = localCheck; this.move = move;
         this.guarded = guarded;
+        this.downloaded = downloaded;
     }
 
     public Result prepareOpen(String directory, Path world) throws IOException { return prepareOpen(directory, world, Action.CHECK); }
@@ -84,6 +90,10 @@ public final class SyncCoordinator {
         var setting = preferences.find(directory, endpoint, owner).orElse(null);
         if (setting == null || !setting.enabled()) return Result.of(Kind.PLAY);
         if (action == Action.NEW_HISTORY) {
+            // Nothing will look after the old history any more, so its snapshots must not depend on it.
+            for (var pending : sessions.pending()) {
+                if (pending.revision().worldId().equals(setting.worldId())) sessions.completeWorld(pending, filesIn(world));
+            }
             setting = preferences.restart(setting);
             try (var lease = repository.lock(setting.worldId())) { checkout(setting, lease); }
             catch (IOException e) { return Result.of(Kind.OFFLINE); }
@@ -119,12 +129,14 @@ public final class SyncCoordinator {
                 }
                 if (pending.state() != SessionRecord.State.READY && pending.state() != SessionRecord.State.PUBLISHING) { superseded.add(pending); continue; }
                 var previous = setting;
-                try (var recovered = sessions.recover(pending, version, dataVersion, owner, lease)) {
+                try (var recovered = sessions.recover(pending, version, dataVersion, owner, world, lease)) {
                     recovered.publish(() -> preferences.published(previous, pending.revision().number(), recovered.fingerprint()));
                     setting = preferences.find(directory, endpoint, owner).orElseThrow();
                 } catch (RevisionRepository.ConflictException e) {
                     conflict = true;
                     superseded.add(pending.withState(SessionRecord.State.CONFLICT));
+                } catch (SessionManager.IncompleteException e) {
+                    superseded.add(pending);
                 } catch (IOException e) { return Result.of(Kind.OFFLINE); }
             }
             try { latest = repository.latest(setting.worldId()); }
@@ -177,6 +189,8 @@ public final class SyncCoordinator {
         };
     }
 
+    private static List<WorldArchive.LocalCopy> filesIn(Path world) { return List.of(file -> world.resolve(file.path())); }
+
     private Path staging() throws IOException { return createStaging(cache, UUID.randomUUID()); }
 
     static Path createStaging(Path cache, UUID id) throws IOException {
@@ -190,6 +204,7 @@ public final class SyncCoordinator {
                               List<SessionRecord> superseded) throws IOException {
         Path staging = staging();
         Path extractedWorld = staging.resolve("world");
+        List<WorldArchive.LocalCopy> local = filesIn(world);
         try {
             Revision expected;
             try { expected = repository.inspect(setting.worldId(), latest); }
@@ -197,9 +212,10 @@ public final class SyncCoordinator {
             SessionManager.compatible(expected, version, dataVersion, owner);
             WorldArchive.Extracted extracted;
             try {
-                extracted = repository.downloadWorld(setting.worldId(), latest, extractedWorld, lease);
+                extracted = repository.downloadWorld(setting.worldId(), latest, extractedWorld, local, lease);
                 if (!expected.equals(extracted.revision())) throw new IOException("World metadata changed during download");
             } catch (IOException e) { throw new CloudReadException(e); }
+            for (var conflict : superseded) sessions.completeWorld(conflict, local);
             localCheck.check(setting.directory());
             Files.createDirectories(replaced);
             Path original = replaced.resolve(setting.directory() + "-" + clock.millis() + "-" + UUID.randomUUID());
@@ -226,6 +242,7 @@ public final class SyncCoordinator {
                 } catch (IOException rollback) { e.addSuppressed(rollback); }
                 throw e;
             }
+            downloaded.accept(world, extracted.entries());
         } finally {
             try { WorldArchive.deleteTree(staging); } catch (IOException ignored) { }
         }
@@ -236,17 +253,13 @@ public final class SyncCoordinator {
         Path target = unique(world.getParent(), world.getFileName() + " (" + device.name() + ")");
         Path staged = staging();
         Path stagedWorld = staged.resolve("world");
-        Path captured = null;
         try {
-            captured = Files.createTempFile(cache, "keep-", ".wva");
             Revision metadata = new Revision(UUID.randomUUID(), 1, target.getFileName().toString(), version, dataVersion, owner);
-            try (OutputStream out = Files.newOutputStream(captured)) { archive.capture(world, metadata, out); }
-            try (InputStream in = Files.newInputStream(captured)) { archive.extract(in, stagedWorld); }
+            archive.assemble(new WorldManifest(metadata, archive.scan(world)), filesIn(world), null, stagedWorld);
             move.move(stagedWorld, target);
             preferences.toggle(target.getFileName().toString(), endpoint, owner, false);
         } finally {
             try { WorldArchive.deleteTree(staged); } catch (IOException ignored) { }
-            if (captured != null) try { Files.deleteIfExists(captured); } catch (IOException ignored) { }
         }
     }
 
@@ -262,6 +275,8 @@ public final class SyncCoordinator {
             try {
                 var extracted = repository.downloadWorld(id, latest, extractedWorld, lease);
                 if (!expected.equals(extracted.revision())) throw new IOException("World metadata changed during download");
+                List<SessionRecord> snapshots = sessions.pending().stream().filter(pending -> pending.revision().worldId().equals(id)).toList();
+                for (var pending : snapshots) sessions.completeWorld(pending, List.of());
                 Path original = setting == null ? null : saves.resolve(setting.directory());
                 Path target = original != null && !Files.exists(original, LinkOption.NOFOLLOW_LINKS) ? original : unique(saves, expected.name());
                 List<SessionRecord> preserved = new ArrayList<>();
@@ -269,8 +284,7 @@ public final class SyncCoordinator {
                 try {
                     move.move(extractedWorld, target);
                     installed = true;
-                    for (var pending : sessions.pending()) {
-                        if (!pending.revision().worldId().equals(id)) continue;
+                    for (var pending : snapshots) {
                         Files.createDirectories(replaced);
                         move.move(sessions.directory(pending), replaced.resolve("restored-" + pending.id()));
                         preserved.add(pending);
@@ -289,6 +303,7 @@ public final class SyncCoordinator {
                     }
                     throw e;
                 }
+                downloaded.accept(target, extracted.entries());
                 return target;
             } finally {
                 try { WorldArchive.deleteTree(staging); } catch (IOException ignored) { }
