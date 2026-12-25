@@ -21,6 +21,7 @@ class SyncCoordinatorTest {
     DeviceIdentity device = new DeviceIdentity(UUID.randomUUID(), "Test device");
     Clock clock = Clock.fixed(Instant.parse("2026-12-02T12:00:00Z"), ZoneOffset.UTC);
     Path world;
+    RegionIndex regions;
 
     @BeforeEach void setup() throws Exception {
         store = new LocalStore(root.resolve("nas"));
@@ -28,6 +29,7 @@ class SyncCoordinatorTest {
         preferences = new BackupPreferences(root.resolve("preferences"));
         sessions = new SessionManager(root.resolve("sessions"), "nas", repository, archive);
         world = Files.createDirectories(root.resolve("saves/World"));
+        regions = new RegionIndex(root.resolve("index"));
         Files.writeString(world.resolve("level.dat"), "local");
     }
 
@@ -36,7 +38,7 @@ class SyncCoordinatorTest {
     SyncCoordinator sync(java.util.function.Predicate<String> guarded) { return sync((a, b) -> Files.move(a, b), guarded); }
     SyncCoordinator sync(SyncCoordinator.Move move, java.util.function.Predicate<String> guarded) {
         return new SyncCoordinator(preferences, repository, sessions, archive, "nas", owner, "1.20.1", 3465,
-                device, clock, root.resolve("sessions"), root.resolve("replaced"), dir -> { }, move, guarded);
+                device, clock, root.resolve("sessions"), root.resolve("replaced"), dir -> { }, move, guarded, regions::downloaded);
     }
     /** Changes a local file once the whole world has been hashed, so the scan is already out of date. */
     SyncCoordinator changesAfterScan(long worldBytes, String file, String content) {
@@ -120,6 +122,24 @@ class SyncCoordinatorTest {
         assertEquals("cloud", Files.readString(world.resolve("level.dat")));
         assertEquals(2, setting().revision()); assertEquals(archive.fingerprint(world), setting().fingerprint());
         try (var paths = Files.walk(root.resolve("replaced"))) { assertTrue(paths.anyMatch(p -> p.getFileName().toString().equals("level.dat"))); }
+    }
+    @Test void aDownloadedWorldNeedsNoFullHashInItsFirstSession() throws Exception {
+        cleanAtOne();
+        Path cloud = Files.createDirectories(root.resolve("cloud/region")).getParent();
+        Files.writeString(cloud.resolve("level.dat"), "cloud");
+        Files.writeString(cloud.resolve("region/r.0.0.mca"), "region 1");
+        publish(cloud, new Revision(setting().worldId(), 2, "World", "1.20.1", 3465, owner));
+        assertEquals(PLAY, sync().prepareOpen("World", world).kind());
+        UUID cloudOnly = UUID.randomUUID();
+        publish(cloud, new Revision(cloudOnly, 1, "Other", "1.20.1", 3465, owner));
+        Path other = sync().download(cloudOnly, world.getParent());
+        for (Path downloaded : List.of(world, other)) {
+            String content = archive.fingerprint(downloaded);
+            regions = new RegionIndex(root.resolve("index"));
+            regions.begin(downloaded);
+            RegionIndexTest.writeUnseen(downloaded, "region/r.0.0.mca", "region 2");
+            assertEquals(content, WorldManifest.fingerprint(regions.scanPaused(archive, downloaded)));
+        }
     }
     @Test void syncOnlyDownloadsWithoutClaimingCheckoutAndOpenStillClaimsIt() throws Exception {
         cleanAtOne(); publish(2, "cloud");
@@ -385,6 +405,7 @@ class SyncCoordinatorTest {
             Files.move(a, b);
         });
         assertThrows(IOException.class, () -> sync.prepareOpen("World", world));
+        assertFalse(Files.exists(root.resolve("index")));
         assertEquals("local", Files.readString(world.resolve("level.dat")));
         assertNoStaging();
     }

@@ -79,14 +79,14 @@ public final class WorldArchive {
         try (DataInputStream in = open(source, MAGIC, WorldManifest.MAGIC)) { return readRevision(in); }
     }
 
-    public record Extracted(Revision revision, String fingerprint) { }
+    public record Extracted(Revision revision, String fingerprint, List<WorldManifest.Entry> entries) { }
 
     public Extracted extract(InputStream source, Path destination) throws IOException {
         Files.createDirectory(destination);
         boolean complete = false;
         try (DataInputStream in = open(source, MAGIC)) {
             Revision revision = readRevision(in);
-            Map<String, byte[]> entries = new TreeMap<>();
+            Map<String, WorldManifest.Entry> entries = new TreeMap<>();
             Set<String> names = new HashSet<>();
             long total = 0;
             int type;
@@ -101,7 +101,7 @@ public final class WorldArchive {
                 Path target = destination.resolve(name).normalize();
                 if (!target.startsWith(destination.normalize())) throw new IOException("Unsafe archive path");
                 if (type == 1) {
-                    entries.put(name, entry(name, 1, 0, new byte[0]));
+                    entries.put(name, WorldManifest.Entry.ofDirectory(name));
                     Files.createDirectories(target);
                     continue;
                 }
@@ -118,13 +118,14 @@ public final class WorldArchive {
                 if (expected.length != 32 || !MessageDigest.isEqual(hash.digest(), expected)) {
                     throw new IOException("Archive checksum mismatch");
                 }
-                entries.put(name, entry(name, 2, size, expected));
+                entries.put(name, WorldManifest.Entry.ofFile(name, size, expected));
             }
             if (in.read() != -1 || !Files.isRegularFile(destination.resolve("level.dat"))) {
                 throw new IOException("Invalid world archive");
             }
             complete = true;
-            return new Extracted(revision, fingerprint(entries));
+            List<WorldManifest.Entry> files = List.copyOf(entries.values());
+            return new Extracted(revision, WorldManifest.fingerprint(files), files);
         } finally {
             if (!complete) deleteTree(destination);
         }
@@ -164,7 +165,7 @@ public final class WorldArchive {
                 }
             }
             complete = true;
-            return new Extracted(manifest.revision(), manifest.fingerprint());
+            return new Extracted(manifest.revision(), manifest.fingerprint(), manifest.entries());
         } finally {
             if (!complete) deleteTree(destination);
         }
@@ -244,6 +245,13 @@ public final class WorldArchive {
 
     /** Lists a world's directories and hashed files, sorted by path. No file is still open when this returns or fails. */
     public List<WorldManifest.Entry> scan(Path world) throws IOException {
+        return scan(world, (file, name, attributes) -> hash(file, name, attributes.size()));
+    }
+
+    /** Called from several threads at once, with attributes read before the file. */
+    @FunctionalInterface interface Hasher { WorldManifest.Entry hash(Path file, String name, BasicFileAttributes attributes) throws IOException; }
+
+    List<WorldManifest.Entry> scan(Path world, Hasher hasher) throws IOException {
         if (Files.isSymbolicLink(world) || !Files.isRegularFile(world.resolve("level.dat"), LinkOption.NOFOLLOW_LINKS)) {
             throw new IOException("World must contain a regular level.dat");
         }
@@ -263,7 +271,7 @@ public final class WorldArchive {
                 long size = attributes.size();
                 if (size > maxBytes - total) throw new IOException("World exceeds archive size limit");
                 total += size;
-                files.add(() -> hash(file, name, size));
+                files.add(() -> hasher.hash(file, name, attributes));
             }
         } catch (UncheckedIOException e) { throw e.getCause(); }
         entries.addAll(inParallel("hash", files, WorldManifest.Entry::size));

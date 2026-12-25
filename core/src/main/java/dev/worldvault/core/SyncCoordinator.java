@@ -4,6 +4,7 @@ import java.io.*;
 import java.nio.file.*;
 import java.time.*;
 import java.util.*;
+import java.util.function.BiConsumer;
 import java.util.function.Predicate;
 
 public final class SyncCoordinator {
@@ -37,35 +38,40 @@ public final class SyncCoordinator {
     private final Move move;
     private final LocalCheck localCheck;
     private final Predicate<String> guarded;
+    private final BiConsumer<Path, List<WorldManifest.Entry>> downloaded;
 
     public SyncCoordinator(BackupPreferences preferences, RevisionRepository repository, SessionManager sessions, WorldArchive archive,
                            String endpoint, UUID owner, String version, int dataVersion, DeviceIdentity device, Clock clock,
                            Path cache, Path replaced, LocalCheck localCheck) {
         this(preferences, repository, sessions, archive, endpoint, owner, version, dataVersion, device, clock, cache, replaced,
-                localCheck, directory -> false);
+                localCheck, directory -> false, (world, files) -> { });
     }
 
+    /** {@code downloaded} is told what each installed cloud copy contains, while its world is still closed. */
     public SyncCoordinator(BackupPreferences preferences, RevisionRepository repository, SessionManager sessions, WorldArchive archive,
                            String endpoint, UUID owner, String version, int dataVersion, DeviceIdentity device, Clock clock,
-                           Path cache, Path replaced, LocalCheck localCheck, Predicate<String> guarded) {
+                           Path cache, Path replaced, LocalCheck localCheck, Predicate<String> guarded,
+                           BiConsumer<Path, List<WorldManifest.Entry>> downloaded) {
         this(preferences, repository, sessions, archive, endpoint, owner, version, dataVersion, device, clock, cache, replaced,
-                localCheck, (source, target) -> Files.move(source, target), guarded);
+                localCheck, (source, target) -> Files.move(source, target), guarded, downloaded);
     }
 
     SyncCoordinator(BackupPreferences preferences, RevisionRepository repository, SessionManager sessions, WorldArchive archive,
                     String endpoint, UUID owner, String version, int dataVersion, DeviceIdentity device, Clock clock,
                     Path cache, Path replaced, LocalCheck localCheck, Move move) {
         this(preferences, repository, sessions, archive, endpoint, owner, version, dataVersion, device, clock, cache, replaced,
-                localCheck, move, directory -> false);
+                localCheck, move, directory -> false, (world, files) -> { });
     }
 
     SyncCoordinator(BackupPreferences preferences, RevisionRepository repository, SessionManager sessions, WorldArchive archive,
                     String endpoint, UUID owner, String version, int dataVersion, DeviceIdentity device, Clock clock,
-                    Path cache, Path replaced, LocalCheck localCheck, Move move, Predicate<String> guarded) {
+                    Path cache, Path replaced, LocalCheck localCheck, Move move, Predicate<String> guarded,
+                    BiConsumer<Path, List<WorldManifest.Entry>> downloaded) {
         this.preferences = preferences; this.repository = repository; this.sessions = sessions; this.archive = archive;
         this.endpoint = endpoint; this.owner = owner; this.version = version; this.dataVersion = dataVersion;
         this.device = device; this.clock = clock; this.cache = cache; this.replaced = replaced; this.localCheck = localCheck; this.move = move;
         this.guarded = guarded;
+        this.downloaded = downloaded;
     }
 
     public Result prepareOpen(String directory, Path world) throws IOException { return prepareOpen(directory, world, Action.CHECK); }
@@ -236,6 +242,7 @@ public final class SyncCoordinator {
                 } catch (IOException rollback) { e.addSuppressed(rollback); }
                 throw e;
             }
+            downloaded.accept(world, extracted.entries());
         } finally {
             try { WorldArchive.deleteTree(staging); } catch (IOException ignored) { }
         }
@@ -296,6 +303,7 @@ public final class SyncCoordinator {
                     }
                     throw e;
                 }
+                downloaded.accept(target, extracted.entries());
                 return target;
             } finally {
                 try { WorldArchive.deleteTree(staging); } catch (IOException ignored) { }

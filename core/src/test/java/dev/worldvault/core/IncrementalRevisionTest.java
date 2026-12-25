@@ -174,7 +174,7 @@ class IncrementalRevisionTest {
             boolean failed = false;
             try (var lease = repository.lock(ID)) {
                 var result = repository.downloadWorld(ID, 2, target, List.of(file -> local.resolve(file.path())), lease);
-                assertEquals(new WorldArchive.Extracted(revision(2), second.world.fingerprint()), result);
+                assertEquals(new WorldArchive.Extracted(revision(2), second.world.fingerprint(), second.world.entries()), result);
             } catch (IOException e) { failed = true; }
             boolean finished = nas.requests < request;
             if (failed) assertFalse(Files.exists(target), "left a partial world after request " + request);

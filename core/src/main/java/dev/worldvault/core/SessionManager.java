@@ -13,12 +13,21 @@ public final class SessionManager {
     private final String endpoint;
     private final RevisionRepository repository;
     private final WorldArchive archive;
+    private final Scanner scanner;
+
+    /** Lists a world for a new snapshot. */
+    @FunctionalInterface public interface Scanner { List<WorldManifest.Entry> scan(WorldArchive archive, Path world) throws IOException; }
 
     public SessionManager(Path cache, String endpoint, RevisionRepository repository, WorldArchive archive) throws IOException {
+        this(cache, endpoint, repository, archive, WorldArchive::scan);
+    }
+
+    public SessionManager(Path cache, String endpoint, RevisionRepository repository, WorldArchive archive, Scanner scanner) throws IOException {
         this.cache = cache.toAbsolutePath().normalize();
         this.endpoint = Objects.requireNonNull(endpoint);
         this.repository = repository;
         this.archive = archive;
+        this.scanner = scanner;
         Files.createDirectories(this.cache);
     }
 
@@ -85,7 +94,7 @@ public final class SessionManager {
         Path manifest = manifest(active.record), contents = contents(active.record);
         try {
             active.localWorld = source;
-            active.manifest = new WorldManifest(active.record.revision(), archive.scan(source));
+            active.manifest = new WorldManifest(active.record.revision(), scanner.scan(archive, source));
             Files.createDirectory(contents);
             archive.collect(active.manifest, repository.missing(active.manifest), List.of(file -> source.resolve(file.path())), contents);
             try (OutputStream output = Files.newOutputStream(manifest)) { active.manifest.write(output); }

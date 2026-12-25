@@ -159,7 +159,7 @@ class WorldArchiveTest {
         List<String> asked = new ArrayList<>();
         Path target = root.resolve("target");
         var result = archive.assemble(manifest, List.of(file -> near.resolve(file.path()), file -> far.resolve(file.path())), stored(world, asked), target);
-        assertEquals(new WorldArchive.Extracted(revision, archive.fingerprint(world)), result);
+        assertEquals(new WorldArchive.Extracted(revision, archive.fingerprint(world), archive.scan(world)), result);
         assertEquals(result.fingerprint(), archive.fingerprint(target));
         assertEquals(List.of("datapacks/test/data.json", "dimensions/mod/moon/region/r.0.0.mca"), asked);
         assertFalse(Files.exists(target.resolve("session.lock")));
