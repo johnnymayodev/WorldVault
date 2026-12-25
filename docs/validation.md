@@ -1,13 +1,13 @@
 # Validation and test status
 
-The current scope is ordinary local singleplayer worlds with opt-in cloud saves, controlled through Minecraft Options. Enabled worlds sync before opening; Manage Worlds includes Cloud Worlds downloads for another device. Other loaders and game versions remain deferred. No production NAS has been accessed and versions 0.1.0 and 0.1.1 are published as alpha builds. Incremental backups are finished and tested locally but not released.
+The current scope is ordinary local singleplayer worlds with opt-in cloud saves, controlled through Minecraft Options. Enabled worlds sync before opening; Manage Worlds includes Cloud Worlds downloads for another device. Other loaders and game versions remain deferred. Real NAS tests used one disposable folder and no live worlds. Versions 0.1.0 and 0.1.1 are published as alpha builds. Incremental backups are finished and tested locally but not released.
 
 | Target | Status |
 | --- | --- |
 | Fabric 1.20.1, Java 17, macOS ARM64 | Build and native settings/cloud-sync smoke test passed |
 | Shared core / SMB configuration, Java 17, macOS ARM64 | Unit tests passed |
 | Shared core / SMB configuration, Linux on Java 17/21/25 and Windows on Java 17 | Unit tests run in CI; the native smoke test does not |
-| Actual NAS behavior | User will test later |
+| One SMB 3.1.1 NAS over Wi-Fi, from macOS ARM64 | Native lifecycle test and the failure tests below passed; other NAS models are untested |
 | Forge / Quilt / NeoForge / other game versions | Deferred |
 
 ## Automated validation
@@ -57,6 +57,18 @@ Incremental backups passed `./gradlew build :fabric:verifyReleaseJar` (321 core 
 
 The released 0.1.1 code and the new code also took turns on one local NAS folder that day. The new version opened and continued a history that 0.1.1 started. 0.1.1 then reported "Unsupported WorldVault archive format", kept the local world, and could not overwrite the newer backup. After updating, that device was offered the usual choice, and Keep both kept both copies. Going back to 0.1.1 published a full archive as the next revision, which the new version read. 0.1.1's Delete from NAS failed on `objects/`, and deleting again with the new version finished it. This ran the core code directly, without Minecraft or SMB.
 
+On December 25, 2026 the same code ran against a real NAS for the first time, in a disposable folder that was deleted afterwards. The NAS spoke SMB 3.1.1 and was reached over Wi-Fi from an M1 Pro. These passed:
+
+- The native lifecycle test in a scratch copy whose fixture store used SMB, with a new connection for every operation.
+- Reported file sizes, renames and uploads that never replace a file, exclusive locks between two connections, Require encryption, and a refused wrong password.
+- A process killed during a first backup, and six connections cut at different points of later ones. The last good revision always restored, and each retry sent only the files that had not finished.
+- Damaged stored files repaired or set aside, a stored file with the wrong size replaced, a missing history noticed, and Delete from NAS leaving nothing.
+- Two simulated devices on one computer: in use, take over, busy, newer copy, and Keep both. 0.1.1 and the new code taking turns gave the same results as on the local folder.
+
+That run found one bug, which 0.1.1 also has. A connection closed itself after 30 seconds without traffic and lost its lock, so a backup failed when reading the world took longer. In 0.1.1 this happened with a 1 GB world, which took 42 seconds to pack. The limit now only counts while the NAS owes an answer. Backups with 35 and 75 seconds of silence finish, and a NAS that vanishes during an upload is noticed after 32 seconds instead of 62. After the fix, `./gradlew build :fabric:verifyReleaseJar` passed (321 core tests and 24 SMB tests, no failures), and the native, failure, and mixed-version tests passed on the NAS again.
+
+Not covered: a second physical computer, Windows, other NAS models, a sleeping computer, a full disk, and a read-only share.
+
 A single Java 17 fingerprint measurement on a closed disposable generated smoke world (24 files, 17,132,503 bytes including its excluded lock) took **262.509 ms**. This is a small fixture measurement, not a large-world or NAS performance claim. The speed section below covers a larger world.
 
 ## Backup speed
@@ -78,6 +90,18 @@ Measured on December 24, 2026 on an M1 Pro with Java 17. The NAS was simulated b
 - The stored-file check after Save & Quit took 1.1 s and read about 62 MB.
 - The test world repeats some terrain, and repeated files are stored once, so its first backup uploaded 511 MB. A real world of this size would upload more and take longer.
 
+The same world on the real NAS over Wi-Fi, December 25, 2026. 0.1.1 ran once, and the new version ran twice where two times are given:
+
+| | 0.1.1 | Incremental |
+| --- | --- | --- |
+| Backup after changes, total | 128.2 s | 3.9 s and 4.1 s |
+| Time the game must stay paused, including connecting | not measured | 0.22 to 0.29 s |
+| First backup, total | as above, it always sends everything | 65.6 s and 65.9 s |
+| Open a newer NAS copy | 23.0 s | 3.2 s |
+| Download to a new device | 21.9 s | 34.2 s |
+
+One upload at a time reached 15 to 17 MB/s, and four at once about 50 MB/s, so a first backup is limited by sending one file at a time.
+
 ## Disposable NAS checklist
 
 Use a new, empty test-only share/subfolder and the packaged JAR.
@@ -97,4 +121,4 @@ Use a new, empty test-only share/subfolder and the packaged JAR.
 13. Close Minecraft and change one byte of a file in `objects/` without changing its size. Open the world and Save & Quit until the check reaches that file. Verify it is repaired and that the next backup removes the `.damaged` copy. Repeat with a file that only the older revision still needs: one toast must appear, and the newest revision must still restore.
 14. Put 0.1.1 on device B and share a world with an updated device A. After A backs up, B must report "Unsupported WorldVault archive format" when opening the world, list it as damaged in Cloud Worlds, and never replace A's backup. Update B and verify the usual choices: a clean copy downloads, and a changed one offers Keep both. Also start once from a history that 0.1.1 created, and verify that the updated device opens it and continues it.
 
-Actual SMB/two-device tests have not been run here. Local fixtures simulate a second device; they do not prove NAS semantics or other operating systems. Additional loaders, game versions, and automatic replaced-copy cleanup remain outside this change.
+One NAS has been tested, with the second device simulated on the same computer. Steps that need the settings screens, a second computer, or a physically disconnected, full, or read-only NAS still have to be done by hand. Additional loaders, game versions, and automatic replaced-copy cleanup remain outside this change.

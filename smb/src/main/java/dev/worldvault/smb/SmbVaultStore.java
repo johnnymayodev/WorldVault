@@ -229,7 +229,7 @@ public final class SmbVaultStore implements VaultStore {
         try { client.close(); } catch (RuntimeException ignored) { }
     }
 
-    private static final class ConnectTimeoutSocketFactory extends SocketFactory {
+    static final class ConnectTimeoutSocketFactory extends SocketFactory {
         private static final int CONNECT_TIMEOUT = (int) TimeUnit.SECONDS.toMillis(10);
         @Override public Socket createSocket() { return new Socket(); }
         @Override public Socket createSocket(String host, int port) throws IOException {
@@ -245,7 +245,7 @@ public final class SmbVaultStore implements VaultStore {
             throw new IOException("Local socket binding is not supported");
         }
         private static Socket connected(InetSocketAddress address) throws IOException {
-            Socket socket = new Socket();
+            Socket socket = new ReplyTimeoutSocket();
             try { socket.connect(address, CONNECT_TIMEOUT); return socket; }
             catch (IOException e) { socket.close(); throw e; }
         }
