@@ -29,7 +29,7 @@ public final class WorldVaultClient implements ClientModInitializer {
     private static WorldVaultClient instance;
     private volatile SaveGuard saveGuard;
     private final RegionIndex regions = new RegionIndex(FabricLoader.getInstance().getGameDir().resolve("worldvault/index"));
-    private final ExecutorService worker = Executors.newSingleThreadExecutor(r -> {
+    private final ThreadPoolExecutor worker = new ThreadPoolExecutor(1, 1, 0, TimeUnit.SECONDS, new LinkedBlockingQueue<>(), r -> {
         Thread thread = new Thread(r, "WorldVault transfers"); thread.setDaemon(true); return thread;
     });
     private volatile SmbEndpoint endpoint;
@@ -670,6 +670,7 @@ public final class WorldVaultClient implements ClientModInitializer {
             return;
         }
         worker.execute(() -> {
+            boolean backedUp = false;
             try {
                 server.getThread().join();
                 if (!state.closed) state.guard.record(state.world);
@@ -677,9 +678,23 @@ public final class WorldVaultClient implements ClientModInitializer {
                 try (var local = WorldLocks.open(directory)) {
                     upload(directory, local.world(), regions::scanClosed, local::close, true);
                 }
+                backedUp = true;
             } catch (Exception e) { backupFailed(directory, e); }
             finally { saving.remove(server); backupCompleted(setting); }
+            if (backedUp) spotCheck(setting, state.world);
         });
+    }
+
+    /** The backup is already complete and reported, so nothing here may look like a failed backup. */
+    private void spotCheck(BackupPreferences.Setting setting, Path world) {
+        if (stopping || !matches(setting)) return;
+        SpotCheck check = new SpotCheck(FabricLoader.getInstance().getGameDir().resolve("worldvault/checks"), () -> stopping, () -> !worker.getQueue().isEmpty());
+        try (VaultStore store = openStore()) {
+            if (check.run(new RevisionRepository(store, new WorldArchive()), setting.worldId(), world) == 0) return;
+            MinecraftClient client = MinecraftClient.getInstance();
+            client.execute(() -> client.getToastManager().add(SystemToast.create(client, SystemToast.Type.WORLD_BACKUP,
+                    Text.translatable("worldvault.nas_damaged"), Text.translatable("worldvault.nas_damaged_hint", setting.directory()))));
+        } catch (Exception e) { LOGGER.info("WorldVault could not check the NAS backup of {}", setting.directory(), e); }
     }
 
     private void queueHeartbeats() {

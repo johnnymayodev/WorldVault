@@ -17,6 +17,10 @@ final class MemoryStore implements VaultStore {
     long sent;
     int requests;
     boolean corruptUploads;
+    /** Paths that are listed but fail when opened, like files on a bad part of a disk. */
+    final Set<String> unreadable = new HashSet<>();
+    /** How many of the next opened files are read wrong although they are stored correctly. */
+    int misreads;
     /** A rename that did not directly follow a passed lease check. */
     boolean renamedUnchecked;
     /** The injected fault hit a rename that worked. */
@@ -67,7 +71,10 @@ final class MemoryStore implements VaultStore {
 
     @Override public InputStream read(String path) throws IOException {
         checked = false;
-        return request(() -> new FilterInputStream(new ByteArrayInputStream(file(path))) {
+        if (unreadable.contains(path)) return request(() -> { throw new IOException("Disk error"); });
+        byte[] misread = misreads-- > 0 ? file(path).clone() : null;
+        if (misread != null) misread[0] ^= 1;
+        return request(() -> new FilterInputStream(new ByteArrayInputStream(misread == null ? file(path) : misread)) {
             @Override public int read() throws IOException { return request(super::read); }
             @Override public int read(byte[] b, int offset, int length) throws IOException { return request(() -> super.read(b, offset, length)); }
         });
@@ -108,6 +115,7 @@ final class MemoryStore implements VaultStore {
             renamedUnchecked |= !checked;
             renameReplyLost |= fault == Fault.REPLY_LOST && requests == failAt;
             files.remove(source);
+            if (unreadable.remove(source)) unreadable.add(target);
             return files.put(target, data);
         });
     }

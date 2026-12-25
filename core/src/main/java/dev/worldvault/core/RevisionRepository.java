@@ -10,7 +10,8 @@ public final class RevisionRepository {
     private static final String REVISION = "[0-9]{20}\\.wva";
     private static final String TEMPORARY = "upload-[0-9a-f-]{36}\\.tmp";
     private static final String DAMAGED = ".damaged";
-    private static final String STORED = "[0-9a-f]{64}(\\.damaged)?|" + TEMPORARY;
+    private static final String CONTENT = "[0-9a-f]{64}";
+    private static final String STORED = CONTENT + "(\\.damaged)?|" + TEMPORARY;
     private final VaultStore store;
     private final WorldArchive archive;
     private final TransferProgress progress;
@@ -287,17 +288,62 @@ public final class RevisionRepository {
             sent = send(local, upload, sent, lease, heartbeat);
             if (!matches(temporary, expected, lease, heartbeat)) throw new IOException("Remote upload checksum mismatch");
             lease.check();
-            if (stored.containsKey(hash)) {
-                // The wrong size is why this is being replaced. Move it aside only now that its replacement is ready.
-                if (stored.containsKey(hash + DAMAGED)) store.delete(target + DAMAGED);
-                store.rename(target, target + DAMAGED);
-            }
+            // The wrong size is why this is being replaced. Move it aside only now that its replacement is ready.
+            if (stored.containsKey(hash)) setAside(id, hash, stored);
             install(temporary, target, expected, lease, heartbeat);
             return sent;
         } catch (IOException e) {
             deleteQuietly(temporary);
             throw e;
         }
+    }
+
+    /** Call directly after a lease check. */
+    private void setAside(UUID id, String hash, Map<String, Long> stored) throws IOException {
+        String target = objects(id) + "/" + hash;
+        if (stored.containsKey(hash + DAMAGED)) store.delete(target + DAMAGED);
+        store.rename(target, target + DAMAGED);
+    }
+
+    /** Contents that count as stored, with their sizes, sorted by hash. */
+    NavigableMap<String, Long> contents(UUID id) throws IOException {
+        NavigableMap<String, Long> contents = new TreeMap<>(stored(id));
+        contents.keySet().removeIf(name -> !name.matches(CONTENT));
+        return contents;
+    }
+
+    /**
+     * Reads a stored content again. It is damaged if two attempts in a row do not give what its name says, or fail
+     * while the NAS still answers.
+     */
+    boolean intact(UUID id, String hash, VaultStore.Lease lease, LeaseHeartbeat heartbeat) throws IOException {
+        byte[] expected = HexFormat.of().parseHex(hash);
+        for (int attempt = 0; attempt < 2; attempt++) {
+            try { if (matches(objects(id) + "/" + hash, expected, lease, heartbeat)) return true; }
+            catch (IOException e) { lease.check(); }
+        }
+        return false;
+    }
+
+    /**
+     * Replaces a damaged content from the local world. It is moved aside first, so if this fails, the next backup that
+     * has the content stores it again.
+     *
+     * @return false if the local world does not have it
+     */
+    boolean repair(UUID id, String hash, Path world, VaultStore.Lease lease) throws IOException {
+        Map<String, Long> stored = stored(id);
+        lease.check();
+        setAside(id, hash, stored);
+        WorldManifest latest = manifest(id, latest(id)).orElse(null);
+        if (latest == null) return false;
+        for (var file : latest.entries()) {
+            Path local = world.resolve(file.path());
+            if (!hash.equals(file.sha256()) || !WorldArchive.holds(local, file)) continue;
+            storeContent(id, hash, local, Map.of(), 0, lease, LeaseHeartbeat.NONE);
+            return true;
+        }
+        return false;
     }
 
     private long send(Path local, VaultStore.Upload upload, long sent, VaultStore.Lease lease, LeaseHeartbeat heartbeat) throws IOException {

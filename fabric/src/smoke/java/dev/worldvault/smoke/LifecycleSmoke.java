@@ -37,6 +37,8 @@ public final class LifecycleSmoke implements ClientModInitializer {
     private String endpoint;
     private long finalRevision = 2;
     private String cloudFingerprint;
+    private Path repairable;
+    private Path unrepairable;
     private java.time.Instant initialHeartbeat;
     private java.util.UUID cloudWorldId;
     private BackupPreferences.Setting leftover;
@@ -156,7 +158,7 @@ public final class LifecycleSmoke implements ClientModInitializer {
                 phase = 520;
                 // A region the player never goes near, so later pauses must not read it.
                 localServer.execute(() -> { localServer.getOverworld().getChunk(200, 200); blockPlaced = true; });
-            } else if (phase == 520 && blockPlaced) {
+            } else if (phase == 520 && blockPlaced && distantRegionSaved()) {
                 blockPlaced = false;
                 phase = 53;
                 client.setScreen(new GameMenuScreen(true));
@@ -228,12 +230,21 @@ public final class LifecycleSmoke implements ClientModInitializer {
                 verifyPausedBackup(3);
                 verifyReuse(mod);
                 require(!Files.exists(savedIndex()), "An open world must not have a saved index");
+                // Quitting keeps the icon, but replaces level.dat_old, so only revision 3 still needs that content.
+                repairable = damageStored(localWorld.resolve("icon.png"));
+                unrepairable = damageStored(localWorld.resolve("level.dat_old"));
                 client.setScreen(null);
                 phase = 54;
                 quit(client);
-            } else if (phase == 54 && !localServer.getThread().isAlive() && ((java.util.Map<?, ?>) get(mod, "saving")).isEmpty()) {
+            } else if (phase == 54 && quitFinished(mod)) {
                 require(preference().revision() == 4, "Cloud creation did not upload on close");
                 require(Files.isRegularFile(savedIndex()), "Save & Quit did not save the index");
+                phase = 541; ticks = 0;
+            } else if (phase == 541) {
+                // The toast is added on the next frame and then slides in.
+                if (++ticks < 40) return;
+                verifySpotCheck(client);
+                screenshot(client, "worldvault-nas-damaged.png");
                 require(new BackupPreferences(preferenceFile).find(leftover.directory(), leftover.endpoint(), leftover.owner()).orElseThrow().equals(leftover), "Uploading changed the leftover record");
                 FixtureStore store = new FixtureStore(fixture.resolve("main-nas"));
                 manualStore = store;
@@ -354,7 +365,7 @@ public final class LifecycleSmoke implements ClientModInitializer {
                 client.setScreen(null);
                 phase = 12;
                 quit(client);
-            } else if (phase == 12 && !localServer.getThread().isAlive() && ((java.util.Map<?, ?>) get(mod, "saving")).isEmpty()) {
+            } else if (phase == 12 && quitFinished(mod)) {
                 require(client.currentScreen instanceof TitleScreen, "Background backup must not replace the title screen");
                 var setting = preference();
                 try (var lease = repository.lock(setting.worldId())) { require(repository.readCheckout(setting.worldId(), lease) == null, "Checkout marker must be cleared after Save & Quit"); }
@@ -379,7 +390,7 @@ public final class LifecycleSmoke implements ClientModInitializer {
                 require(preference().fingerprint().equals(cloudFingerprint), "Downloaded content differs from cloud revision");
                 require(!regionHashes(mod).isEmpty() && !Files.exists(savedIndex()), "The downloaded world's index was not loaded and removed");
                 localServer = client.getServer(); phase = 32; quit(client);
-            } else if (phase == 32 && !localServer.getThread().isAlive() && ((java.util.Map<?, ?>) get(mod, "saving")).isEmpty()) {
+            } else if (phase == 32 && quitFinished(mod)) {
                 require(preference().revision() == 4, "Cloud world did not upload after playing");
                 phase = 33;
                 mod.task(new TitleScreen(), "worldvault.syncing", () -> {
@@ -404,7 +415,7 @@ public final class LifecycleSmoke implements ClientModInitializer {
                         .findFirst().orElseThrow();
                 require(Files.readString(localWorld.getParent().resolve(copied.directory()).resolve("offline-progress.txt")).equals("keep this progress"), "Keep both lost local progress");
                 localServer = client.getServer(); phase = 36; quit(client);
-            } else if (phase == 36 && !localServer.getThread().isAlive() && ((java.util.Map<?, ?>) get(mod, "saving")).isEmpty()) {
+            } else if (phase == 36 && quitFinished(mod)) {
                 finalRevision = 6;
                 require(preference().revision() == finalRevision, "Keep both world did not upload after play");
                 cloudWorldId = preference().worldId();
@@ -650,7 +661,7 @@ public final class LifecycleSmoke implements ClientModInitializer {
                 require(Files.exists(marker(preference().directory())), "Early level failure marker disappeared");
                 phase = 82;
                 quit(client);
-            } else if (phase == 82 && !localServer.getThread().isAlive() && ((java.util.Map<?, ?>) get(mod, "saving")).isEmpty()) {
+            } else if (phase == 82 && quitFinished(mod)) {
                 require(preference().revision() == 0 && repository.latest(preference().worldId()) == 0, "Early level failure must not publish on Save & Quit");
                 try (var lease = repository.lock(preference().worldId())) {
                     require(repository.readCheckout(preference().worldId(), lease) != null, "Early level failure must keep the checkout after quit");
@@ -665,7 +676,7 @@ public final class LifecycleSmoke implements ClientModInitializer {
                 playerId = client.player.getUuidAsString();
                 phase = 84;
                 quit(client);
-            } else if (phase == 84 && !localServer.getThread().isAlive() && ((java.util.Map<?, ?>) get(mod, "saving")).isEmpty()) {
+            } else if (phase == 84 && quitFinished(mod)) {
                 require(preference().revision() == 1 && repository.latest(preference().worldId()) == 1, "One clean session must clear the early failure and upload");
                 require(!Files.exists(marker(preference().directory())), "Clean session must remove the failure marker");
                 try (var lease = repository.lock(preference().worldId())) {
@@ -722,7 +733,7 @@ public final class LifecycleSmoke implements ClientModInitializer {
                 workerRelease.countDown();
                 phase = 90;
                 ticks = 0;
-            } else if (phase == 90 && !localServer.getThread().isAlive() && ((java.util.Map<?, ?>) get(mod, "saving")).isEmpty()) {
+            } else if (phase == 90 && quitFinished(mod)) {
                 require(preference().revision() == 2 && repository.latest(preference().worldId()) == 2, "Held clean quit must upload despite the second world's failure");
                 require(!Files.exists(marker(preference().directory())), "Held clean quit must not create a first-world marker");
                 try (var lease = repository.lock(preference().worldId())) {
@@ -751,7 +762,7 @@ public final class LifecycleSmoke implements ClientModInitializer {
                 }
                 phase = 93;
                 quit(client);
-            } else if (phase == 93 && !localServer.getThread().isAlive() && ((java.util.Map<?, ?>) get(mod, "saving")).isEmpty()) {
+            } else if (phase == 93 && quitFinished(mod)) {
                 require(preference().revision() == 2 && repository.latest(preference().worldId()) == 2, "Player-data replacement failure must not publish on Save & Quit");
                 require(Files.exists(marker(preference().directory())), "Player-data failure marker must persist after quit");
                 try (var lease = repository.lock(preference().worldId())) {
@@ -778,7 +789,7 @@ public final class LifecycleSmoke implements ClientModInitializer {
                 localServer = client.getServer();
                 phase = 96;
                 quit(client);
-            } else if (phase == 96 && !localServer.getThread().isAlive() && ((java.util.Map<?, ?>) get(mod, "saving")).isEmpty()) {
+            } else if (phase == 96 && quitFinished(mod)) {
                 require(preference().revision() == 3 && repository.latest(preference().worldId()) == 3, "Clean session after a failed quit must upload");
                 System.out.println("WorldVault smoke: clean session cleared the guard");
                 require(!Files.exists(marker(preference().directory())), "Clean session must remove the marker");
@@ -820,7 +831,7 @@ public final class LifecycleSmoke implements ClientModInitializer {
                 dev.worldvault.smoke.ChunkSaveFault.fail = false;
                 phase = 983;
                 quit(client);
-            } else if (phase == 983 && !localServer.getThread().isAlive() && ((java.util.Map<?, ?>) get(mod, "saving")).isEmpty()) {
+            } else if (phase == 983 && quitFinished(mod)) {
                 require(preference().revision() == 4 && repository.latest(preference().worldId()) == 4, "Chunk serialization failure must not publish on Save & Quit");
                 require(Files.exists(marker(preference().directory())), "Chunk failure marker must persist after quit");
                 try (var lease = repository.lock(preference().worldId())) {
@@ -834,7 +845,7 @@ public final class LifecycleSmoke implements ClientModInitializer {
                 localServer = client.getServer();
                 phase = 985;
                 quit(client);
-            } else if (phase == 985 && !localServer.getThread().isAlive() && ((java.util.Map<?, ?>) get(mod, "saving")).isEmpty()) {
+            } else if (phase == 985 && quitFinished(mod)) {
                 require(preference().revision() == 5 && repository.latest(preference().worldId()) == 5, "Clean session after a chunk failure must upload");
                 require(!Files.exists(marker(preference().directory())), "Clean session must remove the chunk failure marker");
                 try (var lease = repository.lock(preference().worldId())) {
@@ -854,7 +865,7 @@ public final class LifecycleSmoke implements ClientModInitializer {
                 require(Files.exists(marker(preference().directory())), "Guarded open must keep the save-failure marker");
                 phase = 991;
                 quit(client);
-            } else if (phase == 991 && !localServer.getThread().isAlive() && ((java.util.Map<?, ?>) get(mod, "saving")).isEmpty()) {
+            } else if (phase == 991 && quitFinished(mod)) {
                 require(preference().revision() == 7 && repository.latest(preference().worldId()) == 7, "Clean quit must retry the held pending snapshot and publish current progress");
                 require(!Files.exists(marker(preference().directory())), "Clean quit must clear the guard");
                 require(new SessionManager(FabricLoader.getInstance().getGameDir().resolve("worldvault/sessions"), endpoint, repository, new WorldArchive()).pending().isEmpty(), "Clean quit must publish the held pending snapshot");
@@ -1169,13 +1180,46 @@ public final class LifecycleSmoke implements ClientModInitializer {
                 .findFirst().orElseThrow().onPress();
     }
 
-    /** While the world is still paused, the published revision must be exactly what a full read of it gives. */
+    /** While the world is paused or closed, the published revision must be exactly what a full read of it gives. */
     private void verifyPausedBackup(long revision) throws Exception {
         String expected = new WorldArchive().fingerprint(localWorld);
-        require(preference().fingerprint().equals(expected), "Pause backup " + revision + " differs from the paused world");
+        require(preference().fingerprint().equals(expected), "Backup " + revision + " differs from the local world");
         Path published = fixture.resolve("paused-" + revision);
         try (var lease = repository.lock(preference().worldId())) { repository.download(preference().worldId(), revision, published, lease); }
-        require(new WorldArchive().fingerprint(published).equals(expected), "Published pause backup " + revision + " differs from the paused world");
+        require(new WorldArchive().fingerprint(published).equals(expected), "Published backup " + revision + " differs from the local world");
+    }
+    /** Flips the first byte of what the NAS stores for a file of the paused world, as a failing disk would. */
+    private Path damageStored(Path file) throws Exception {
+        byte[] data = Files.readAllBytes(file);
+        String hash = java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256").digest(data));
+        Path stored;
+        try (var paths = Files.walk(fixture.resolve("nas"))) { stored = paths.filter(path -> path.endsWith(hash)).findFirst().orElseThrow(); }
+        data[0] ^= 1;
+        Files.write(stored, data);
+        return stored;
+    }
+    /** The world is closed and backed up, and the check of its NAS files that follows has released the world again. */
+    private boolean quitFinished(WorldVaultClient mod) throws ReflectiveOperationException {
+        var worker = (java.util.concurrent.ThreadPoolExecutor) get(mod, "worker");
+        return !localServer.getThread().isAlive() && ((java.util.Map<?, ?>) get(mod, "saving")).isEmpty()
+                && worker.getActiveCount() == 0 && worker.getQueue().isEmpty();
+    }
+    private void verifySpotCheck(MinecraftClient client) throws Exception {
+        String hash = java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256").digest(Files.readAllBytes(repairable)));
+        require(repairable.endsWith(hash), "Save & Quit did not repair a damaged NAS file");
+        require(!Files.exists(unrepairable) && Files.isRegularFile(unrepairable.resolveSibling(unrepairable.getFileName() + ".damaged")), "A NAS file that cannot be repaired was not set aside");
+        require(client.getToastManager().getToast(net.minecraft.client.toast.SystemToast.class, net.minecraft.client.toast.SystemToast.Type.WORLD_BACKUP) != null, "A NAS file that cannot be repaired was not reported");
+        verifyPausedBackup(4);
+    }
+    /** The game unloads and saves the 400 chunks it made for the distant one a little later. After that it leaves the region alone. */
+    private boolean distantRegionSaved() throws java.io.IOException {
+        Path region = localWorld.resolve("region/r.6.6.mca");
+        if (!Files.exists(region)) return false;
+        java.nio.ByteBuffer header = java.nio.ByteBuffer.allocate(4096);
+        try (var channel = java.nio.channels.FileChannel.open(region)) { while (header.hasRemaining() && channel.read(header) >= 0) { } }
+        int chunks = 0;
+        for (header.flip(); header.remaining() >= 4; ) if (header.getInt() != 0) chunks++;
+        return chunks >= 400;
     }
     private Path savedIndex() {
         return FabricLoader.getInstance().getGameDir().resolve("worldvault/index").resolve(localWorld.getFileName().toString());

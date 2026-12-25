@@ -197,7 +197,7 @@ public final class WorldArchive {
         inParallel("capture", copies, WorldManifest.Entry::size);
     }
 
-    private static boolean holds(Path path, WorldManifest.Entry file) {
+    static boolean holds(Path path, WorldManifest.Entry file) {
         try {
             return Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS) && Files.size(path) == file.size()
                     && hash(path, file.path(), file.size()).equals(file);
