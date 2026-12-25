@@ -144,6 +144,7 @@ class RevisionRepositoryTest {
         OwnershipStore(VaultStore delegate, Path nas) { this.delegate = delegate; this.nas = nas; }
 
         public List<String> list(String directory) throws IOException { return delegate.list(directory); }
+        public Map<String, Long> sizes(String directory) throws IOException { return delegate.sizes(directory); }
         public void mkdirs(String directory) throws IOException { delegate.mkdirs(directory); }
         public InputStream read(String path) throws IOException {
             if (failRead) throw new IOException("Read failed");

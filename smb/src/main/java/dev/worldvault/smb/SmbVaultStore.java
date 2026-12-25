@@ -3,7 +3,7 @@ package dev.worldvault.smb;
 import com.hierynomus.mserref.NtStatus;
 import com.hierynomus.msdtyp.AccessMask;
 import com.hierynomus.msfscc.FileAttributes;
-import com.hierynomus.msfscc.fileinformation.FileStandardInformation;
+import com.hierynomus.msfscc.fileinformation.*;
 import com.hierynomus.mssmb2.*;
 import com.hierynomus.smbj.*;
 import com.hierynomus.smbj.auth.AuthenticationContext;
@@ -68,10 +68,22 @@ public final class SmbVaultStore implements VaultStore {
     private String remote(String relative) { return (prefix + VaultStore.path(relative)).replace('/', '\\'); }
 
     @Override public List<String> list(String directory) throws IOException {
-        try {
-            return share.list(remote(directory)).stream().map(info -> info.getFileName())
-                    .filter(name -> !name.equals(".") && !name.equals("..")).toList();
-        } catch (RuntimeException e) { throw failure(e); }
+        return List.copyOf(sizes(directory).keySet());
+    }
+
+    @Override public Map<String, Long> sizes(String directory) throws IOException {
+        try { return sizes(share.list(remote(directory))); }
+        catch (RuntimeException e) { throw failure(e); }
+    }
+
+    /** The server sends sizes with the names, so this costs no extra request. */
+    static Map<String, Long> sizes(List<FileIdBothDirectoryInformation> entries) {
+        Map<String, Long> sizes = new LinkedHashMap<>();
+        for (var entry : entries) {
+            String name = entry.getFileName();
+            if (!name.equals(".") && !name.equals("..")) sizes.put(name, entry.getEndOfFile());
+        }
+        return sizes;
     }
 
     @Override public void mkdirs(String directory) throws IOException {

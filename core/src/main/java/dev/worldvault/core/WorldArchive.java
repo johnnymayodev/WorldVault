@@ -9,7 +9,8 @@ import java.util.concurrent.*;
 import java.util.zip.*;
 
 public final class WorldArchive {
-    private static final int MAGIC = 0x57564131;
+    static final int MAGIC = 0x57564131;
+    static final String UNSUPPORTED = "Unsupported WorldVault archive format";
     static final long MAX_BYTES = 1L << 40;
     static final int MAX_ENTRIES = 1_000_000;
     private static final int HASH_THREADS = 4;
@@ -217,7 +218,7 @@ public final class WorldArchive {
         try {
             int magic = in.readInt();
             for (int format : formats) if (magic == format) return in;
-            throw new IOException("Unsupported WorldVault archive format");
+            throw new IOException(UNSUPPORTED);
         } catch (IOException e) { in.close(); throw e; }
     }
 

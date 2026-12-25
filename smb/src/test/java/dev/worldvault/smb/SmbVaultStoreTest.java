@@ -1,11 +1,14 @@
 package dev.worldvault.smb;
 
 import com.hierynomus.mserref.NtStatus;
+import com.hierynomus.msfscc.fileinformation.*;
 import com.hierynomus.mssmb2.SMB2MessageCommandCode;
 import com.hierynomus.mssmb2.SMBApiException;
 import dev.worldvault.core.VaultStore;
 import org.junit.jupiter.api.*;
 import java.io.*;
+import java.nio.*;
+import java.nio.charset.StandardCharsets;
 import java.util.*;
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -56,6 +59,37 @@ class SmbVaultStoreTest {
         assertFalse(SmbVaultStore.lockFailure(new IllegalStateException("disconnected")) instanceof VaultStore.BusyException);
     }
 
+    /** The bytes a server sends for a folder listing (MS-FSCC FileIdBothDirectoryInformation). */
+    private static byte[] listing(Map<String, Long> files) {
+        ByteBuffer buffer = ByteBuffer.allocate(4096).order(ByteOrder.LITTLE_ENDIAN);
+        int start = 0;
+        var names = files.entrySet().iterator();
+        while (names.hasNext()) {
+            var file = names.next();
+            byte[] name = file.getKey().getBytes(StandardCharsets.UTF_16LE);
+            int length = (104 + name.length + 7) / 8 * 8;
+            buffer.putInt(start, names.hasNext() ? length : 0);
+            buffer.putLong(start + 40, file.getValue());
+            buffer.putLong(start + 48, 1 << 20);
+            buffer.putInt(start + 60, name.length);
+            buffer.put(start + 104, name);
+            start += length;
+        }
+        return Arrays.copyOf(buffer.array(), start);
+    }
+
+    @Test void folderListingGivesExactSizes() throws Exception {
+        String hash = "a1".repeat(32);
+        Map<String, Long> files = new LinkedHashMap<>();
+        files.put(".", 0L);
+        files.put("..", 0L);
+        files.put(hash, 5_000_000_000L);
+        files.put(hash + ".damaged", 3L);
+        var entries = FileInformationFactory.parseFileInformationList(listing(files),
+                FileInformationFactory.getDecoder(FileIdBothDirectoryInformation.class));
+        assertEquals(Map.of(hash, 5_000_000_000L, hash + ".damaged", 3L), SmbVaultStore.sizes(entries));
+    }
+
     private static final class FakeStore implements VaultStore {
         final Map<String, byte[]> files = new HashMap<>();
         boolean failRead;
@@ -64,6 +98,11 @@ class SmbVaultStoreTest {
         boolean collideRename;
 
         public List<String> list(String directory) { return List.copyOf(files.keySet()); }
+        public Map<String, Long> sizes(String directory) {
+            Map<String, Long> sizes = new HashMap<>();
+            files.forEach((name, data) -> sizes.put(name, (long) data.length));
+            return sizes;
+        }
         public void mkdirs(String directory) { }
         public InputStream read(String path) throws IOException {
             if (failRead) throw new IOException("Read failed");

@@ -4,7 +4,7 @@ import dev.worldvault.core.VaultStore;
 import java.io.*;
 import java.nio.channels.*;
 import java.nio.file.*;
-import java.util.List;
+import java.util.*;
 
 final class FixtureStore implements VaultStore {
     private final Path root;
@@ -13,6 +13,11 @@ final class FixtureStore implements VaultStore {
     private Path resolve(String name) { return root.resolve(VaultStore.path(name)); }
     public List<String> list(String directory) throws IOException {
         try (var paths = Files.list(resolve(directory))) { return paths.map(p -> p.getFileName().toString()).toList(); }
+    }
+    public Map<String, Long> sizes(String directory) throws IOException {
+        Map<String, Long> sizes = new HashMap<>();
+        for (String name : list(directory)) sizes.put(name, Files.size(resolve(directory).resolve(name)));
+        return sizes;
     }
     public void mkdirs(String directory) throws IOException { Files.createDirectories(resolve(directory)); }
     public InputStream read(String path) throws IOException { return Files.newInputStream(resolve(path)); }

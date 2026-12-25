@@ -4,7 +4,7 @@ import java.io.*;
 import java.security.MessageDigest;
 import java.util.*;
 import java.util.regex.Pattern;
-import java.util.zip.GZIPOutputStream;
+import java.util.zip.*;
 
 /**
  * A format 2 revision: what a world contains, without the file contents. Contents are stored separately by hash.
@@ -59,7 +59,19 @@ public record WorldManifest(Revision revision, List<Entry> entries) {
     }
 
     static WorldManifest read(InputStream source, long maxBytes, int maxEntries) throws IOException {
-        try (DataInputStream in = WorldArchive.open(source, MAGIC)) {
+        return readIfManifest(source, maxBytes, maxEntries).orElseThrow(() -> new IOException(WorldArchive.UNSUPPORTED));
+    }
+
+    /** Reads a stored revision of either format. Empty for format 1, which holds its own file contents. */
+    static Optional<WorldManifest> readIfManifest(InputStream source) throws IOException {
+        return readIfManifest(source, WorldArchive.MAX_BYTES, WorldArchive.MAX_ENTRIES);
+    }
+
+    private static Optional<WorldManifest> readIfManifest(InputStream source, long maxBytes, int maxEntries) throws IOException {
+        try (DataInputStream in = new DataInputStream(new GZIPInputStream(source))) {
+            int magic = in.readInt();
+            if (magic == WorldArchive.MAGIC) return Optional.empty();
+            if (magic != MAGIC) throw new IOException(WorldArchive.UNSUPPORTED);
             Revision revision = WorldArchive.readRevision(in);
             List<Entry> entries = new ArrayList<>();
             long total = 0;
@@ -77,7 +89,7 @@ public record WorldManifest(Revision revision, List<Entry> entries) {
                 total += size;
             }
             if (in.read() != -1) throw new IOException("Unexpected data after manifest");
-            return new WorldManifest(revision, entries);
+            return Optional.of(new WorldManifest(revision, entries));
         } catch (IllegalArgumentException e) { throw new IOException("Invalid world manifest", e); }
     }
 
@@ -95,6 +107,13 @@ public record WorldManifest(Revision revision, List<Entry> entries) {
             }
             out.writeByte(0);
         }
+    }
+
+    /** Distinct file contents by hash, with their sizes. Empty files need no stored content. */
+    public Map<String, Long> contents() {
+        Map<String, Long> contents = new LinkedHashMap<>();
+        for (Entry entry : entries) if (!entry.directory() && entry.size() > 0) contents.put(entry.sha256(), entry.size());
+        return contents;
     }
 
     public String fingerprint() throws IOException { return fingerprint(entries); }

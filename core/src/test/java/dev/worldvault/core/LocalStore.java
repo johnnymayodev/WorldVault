@@ -21,6 +21,11 @@ final class LocalStore implements VaultStore {
         if (failList) throw new IOException("Fixture access denied");
         try (var paths = Files.list(resolve(directory))) { return paths.map(p -> p.getFileName().toString()).toList(); }
     }
+    @Override public Map<String, Long> sizes(String directory) throws IOException {
+        Map<String, Long> sizes = new HashMap<>();
+        for (String name : list(directory)) sizes.put(name, Files.size(resolve(directory).resolve(name)));
+        return sizes;
+    }
     @Override public void mkdirs(String directory) throws IOException { Files.createDirectories(resolve(directory)); }
     @Override public InputStream read(String path) throws IOException {
         if (failRead && path.endsWith(".wva")) throw new IOException("NAS read failed");

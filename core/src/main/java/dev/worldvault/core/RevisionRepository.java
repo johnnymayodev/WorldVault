@@ -6,6 +6,11 @@ import java.security.*;
 import java.util.*;
 
 public final class RevisionRepository {
+    private static final String OBJECTS = "objects";
+    private static final String REVISION = "[0-9]{20}\\.wva";
+    private static final String TEMPORARY = "upload-[0-9a-f-]{36}\\.tmp";
+    private static final String DAMAGED = ".damaged";
+    private static final String STORED = "[0-9a-f]{64}(\\.damaged)?|" + TEMPORARY;
     private final VaultStore store;
     private final WorldArchive archive;
     private final TransferProgress progress;
@@ -120,7 +125,7 @@ public final class RevisionRepository {
     public List<Long> numbers(UUID id) throws IOException {
         List<Long> result = new ArrayList<>();
         for (String name : store.list(directory(id))) {
-            if (name.matches("[0-9]{20}\\.wva")) {
+            if (name.matches(REVISION)) {
                 try {
                     long number = Long.parseLong(name.substring(0, 20));
                     if (number > 0) result.add(number);
@@ -177,43 +182,134 @@ public final class RevisionRepository {
 
     public void publish(Path captured, Revision revision, long base, VaultStore.Lease lease, LeaseHeartbeat heartbeat) throws IOException {
         lease.check();
+        byte[] expected = hash(Files.newInputStream(captured), lease, heartbeat);
+        if (published(revision, expected, base, lease, heartbeat)) return;
+        commit(captured, revision, expected, base, 0, lease, heartbeat);
+    }
+
+    /**
+     * Publishes a manifest after storing the contents the NAS lacks, read from a folder of files named by hash.
+     * Renaming the manifest is the only commit point: an earlier failure leaves the previous revision intact, and
+     * the next attempt reuses every content that finished.
+     */
+    public void publish(Path manifest, Path contents, long base, VaultStore.Lease lease, LeaseHeartbeat heartbeat) throws IOException {
+        lease.check();
+        WorldManifest world;
+        try (InputStream input = Files.newInputStream(manifest)) { world = WorldManifest.read(input); }
+        byte[] expected = hash(Files.newInputStream(manifest), lease, heartbeat);
+        if (published(world.revision(), expected, base, lease, heartbeat)) return;
+        long sent = storeMissing(world, contents, lease, heartbeat);
+        commit(manifest, world.revision(), expected, base, sent, lease, heartbeat);
+    }
+
+    /** True if an earlier attempt already published these bytes. */
+    private boolean published(Revision revision, byte[] expected, long base, VaultStore.Lease lease, LeaseHeartbeat heartbeat) throws IOException {
         long latest = latest(revision.worldId());
-        String target = path(revision.worldId(), revision.number());
-        if (latest == revision.number() && equal(captured, target, lease, heartbeat)) { lease.check(); return; }
+        if (latest == revision.number() && matches(path(revision.worldId(), latest), expected, lease, heartbeat)) { lease.check(); return true; }
         if (latest != base || revision.number() != base + 1) throw new ConflictException();
+        return false;
+    }
+
+    private void commit(Path captured, Revision revision, byte[] expected, long base, long sent,
+                        VaultStore.Lease lease, LeaseHeartbeat heartbeat) throws IOException {
+        String target = path(revision.worldId(), revision.number());
         String temporary = directory(revision.worldId()) + "/upload-" + UUID.randomUUID() + ".tmp";
         VaultStore.Upload upload = store.upload(temporary);
         try {
-            try (upload; InputStream input = Files.newInputStream(captured)) {
-                OutputStream output = upload.stream();
-                byte[] buffer = new byte[65536];
-                long total = 0;
-                int count;
-                while ((count = input.read(buffer)) != -1) {
-                    output.write(buffer, 0, count);
-                    total += count;
-                    progress.update("upload", total);
-                    heartbeat.beat(lease);
-                }
-                upload.flush();
-                if (upload.size() != Files.size(captured)) throw new IOException("Remote upload length mismatch");
-            }
+            send(captured, upload, sent, lease, heartbeat);
             lease.check();
             if (latest(revision.worldId()) != base) throw new ConflictException();
-            if (!equal(captured, temporary, lease, heartbeat)) throw new IOException("Remote upload checksum mismatch");
+            if (!matches(temporary, expected, lease, heartbeat)) throw new IOException("Remote upload checksum mismatch");
             lease.check();
         } catch (IOException e) {
             deleteQuietly(temporary);
             throw e;
         }
+        install(temporary, target, expected, lease, heartbeat);
+        lease.check();
+        if (!matches(target, expected, lease, heartbeat)) throw new IOException("Published revision checksum mismatch");
+    }
+
+    /** Uploads every content the NAS lacks and returns the bytes sent. */
+    private long storeMissing(WorldManifest manifest, Path contents, VaultStore.Lease lease, LeaseHeartbeat heartbeat) throws IOException {
+        UUID id = manifest.revision().worldId();
+        Map<String, Long> stored = stored(id);
+        Map<String, Long> missing = missing(manifest, stored);
+        if (missing.isEmpty()) return 0;
+        for (var content : missing.entrySet()) {
+            Path local = contents.resolve(content.getKey());
+            if (!Files.isRegularFile(local) || Files.size(local) != content.getValue()) throw new IOException("Local backup copy is incomplete");
+        }
+        if (stored.isEmpty()) store.mkdirs(objects(id));
+        long sent = 0;
+        for (String hash : missing.keySet()) sent = storeContent(id, hash, contents.resolve(hash), stored, sent, lease, heartbeat);
+        if (!missing(manifest, stored(id)).isEmpty()) throw new IOException("NAS did not keep every uploaded file");
+        return sent;
+    }
+
+    /** A content gets its final name only after it was flushed, read back, and matched. */
+    private long storeContent(UUID id, String hash, Path local, Map<String, Long> stored, long sent,
+                              VaultStore.Lease lease, LeaseHeartbeat heartbeat) throws IOException {
+        byte[] expected = HexFormat.of().parseHex(hash);
+        String target = objects(id) + "/" + hash;
+        String temporary = objects(id) + "/upload-" + UUID.randomUUID() + ".tmp";
+        VaultStore.Upload upload = store.upload(temporary);
+        try {
+            sent = send(local, upload, sent, lease, heartbeat);
+            if (!matches(temporary, expected, lease, heartbeat)) throw new IOException("Remote upload checksum mismatch");
+            lease.check();
+            if (stored.containsKey(hash)) {
+                // The wrong size is why this is being replaced. Move it aside only now that its replacement is ready.
+                if (stored.containsKey(hash + DAMAGED)) store.delete(target + DAMAGED);
+                store.rename(target, target + DAMAGED);
+            }
+            install(temporary, target, expected, lease, heartbeat);
+            return sent;
+        } catch (IOException e) {
+            deleteQuietly(temporary);
+            throw e;
+        }
+    }
+
+    private long send(Path local, VaultStore.Upload upload, long sent, VaultStore.Lease lease, LeaseHeartbeat heartbeat) throws IOException {
+        try (upload; InputStream input = Files.newInputStream(local)) {
+            OutputStream output = upload.stream();
+            byte[] buffer = new byte[65536];
+            int count;
+            while ((count = input.read(buffer)) != -1) {
+                output.write(buffer, 0, count);
+                sent += count;
+                progress.update("upload", sent);
+                heartbeat.beat(lease);
+            }
+            upload.flush();
+            if (upload.size() != Files.size(local)) throw new IOException("Remote upload length mismatch");
+        }
+        return sent;
+    }
+
+    /** A rename that reports failure may still have happened, so the target's content decides. */
+    private void install(String temporary, String target, byte[] expected, VaultStore.Lease lease, LeaseHeartbeat heartbeat) throws IOException {
         try { store.rename(temporary, target); }
         catch (IOException uncertain) {
             lease.check();
-            try { if (!equal(captured, target, lease, heartbeat)) throw uncertain; }
-            catch (IOException check) { uncertain.addSuppressed(check == uncertain ? new IOException("Rename unconfirmed") : check); throw uncertain; }
+            try { if (matches(target, expected, lease, heartbeat)) return; }
+            catch (IOException check) { uncertain.addSuppressed(check); throw uncertain; }
+            uncertain.addSuppressed(new IOException("Rename unconfirmed"));
+            throw uncertain;
         }
-        lease.check();
-        if (!equal(captured, target, lease, heartbeat)) throw new IOException("Published revision checksum mismatch");
+    }
+
+    /** Stored contents and their sizes, by name. Empty before a world's first incremental backup. */
+    private Map<String, Long> stored(UUID id) throws IOException {
+        return store.list(directory(id)).contains(OBJECTS) ? store.sizes(objects(id)) : Map.of();
+    }
+
+    /** A content counts as stored only if its size matches too. */
+    private static Map<String, Long> missing(WorldManifest manifest, Map<String, Long> stored) {
+        Map<String, Long> missing = manifest.contents();
+        missing.entrySet().removeIf(content -> content.getValue().equals(stored.get(content.getKey())));
+        return missing;
     }
 
     public void prune(UUID id, VaultStore.Lease lease) throws IOException {
@@ -222,37 +318,73 @@ public final class RevisionRepository {
             lease.check();
             store.delete(path(id, number));
         }
+        pruneContents(id, lease);
     }
 
-    public void deleteBackups(UUID id) throws IOException {
-        try (VaultStore.Lease lease = lock(id)) {
-            for (String name : store.list(directory(id))) {
-                if (!name.matches("[0-9]{20}\\.wva|upload-[0-9a-f-]{36}\\.tmp|checkout\\.properties|checkout-[0-9a-f-]{36}\\.tmp")) continue;
-                lease.check();
-                store.delete(directory(id) + "/" + name);
+    /** Deletes nothing unless every remaining revision could be read, because any of them may need a stored content. */
+    private void pruneContents(UUID id, VaultStore.Lease lease) throws IOException {
+        Map<String, Long> stored = stored(id);
+        if (stored.isEmpty()) return;
+        Map<String, Long> referenced = new HashMap<>();
+        for (long number : numbers(id)) {
+            try (InputStream input = store.read(path(id, number))) {
+                WorldManifest manifest = WorldManifest.readIfManifest(input).orElse(null);
+                if (manifest == null) continue;
+                validate(manifest.revision(), id, number);
+                referenced.putAll(manifest.contents());
+            }
+        }
+        // The exclusive lease means no other writer owns a temporary file.
+        for (String name : stored.keySet()) {
+            if (!name.matches(STORED) || referenced.containsKey(name)) continue;
+            if (name.endsWith(DAMAGED)) {
+                String hash = name.substring(0, name.length() - DAMAGED.length());
+                // Keep a damaged file until a good copy of a content that is still needed replaces it.
+                if (referenced.containsKey(hash) && !referenced.get(hash).equals(stored.get(hash))) continue;
             }
             lease.check();
+            store.delete(objects(id) + "/" + name);
+        }
+    }
+
+    /** Revisions go first, so an interrupted deletion never leaves one without its contents. */
+    public void deleteBackups(UUID id) throws IOException {
+        try (VaultStore.Lease lease = lock(id)) {
+            deleteAll(directory(id), REVISION, lease);
+            lease.check();
             if (!numbers(id).isEmpty()) throw new IOException("NAS backup deletion was not confirmed");
+            if (store.list(directory(id)).contains(OBJECTS)) {
+                deleteAll(objects(id), STORED, lease);
+                lease.check();
+                store.deleteDirectory(objects(id));
+            }
+            deleteAll(directory(id), TEMPORARY + "|checkout\\.properties|checkout-[0-9a-f-]{36}\\.tmp", lease);
         }
         store.delete(directory(id) + "/session.lock");
         store.deleteDirectory(directory(id));
+    }
+
+    private void deleteAll(String directory, String names, VaultStore.Lease lease) throws IOException {
+        for (String name : store.list(directory).stream().filter(name -> name.matches(names)).sorted().toList()) {
+            lease.check();
+            store.delete(directory + "/" + name);
+        }
     }
 
     private void deleteQuietly(String path) {
         try { store.delete(path); } catch (IOException ignored) { }
     }
 
-    private boolean equal(Path local, String remote, VaultStore.Lease lease, LeaseHeartbeat heartbeat) throws IOException {
-        try (InputStream a = Files.newInputStream(local); InputStream b = store.read(remote)) {
-            return MessageDigest.isEqual(hash(a, lease, heartbeat), hash(b, lease, heartbeat));
-        }
+    private boolean matches(String remote, byte[] expected, VaultStore.Lease lease, LeaseHeartbeat heartbeat) throws IOException {
+        return MessageDigest.isEqual(expected, hash(store.read(remote), lease, heartbeat));
     }
 
+    /** Closes the source. */
     private static byte[] hash(InputStream source, VaultStore.Lease lease, LeaseHeartbeat heartbeat) throws IOException {
         MessageDigest hash = WorldArchive.sha256();
         byte[] bytes = new byte[65536];
         int count;
-        while ((count = source.read(bytes)) != -1) { hash.update(bytes, 0, count); heartbeat.beat(lease); }
+        try (source) { while ((count = source.read(bytes)) != -1) { hash.update(bytes, 0, count); heartbeat.beat(lease); } }
         return hash.digest();
     }
 
@@ -261,6 +393,7 @@ public final class RevisionRepository {
     }
 
     private static String directory(UUID id) { return "WorldVault/" + id; }
+    private static String objects(UUID id) { return directory(id) + "/" + OBJECTS; }
     private static String path(UUID id, long number) { return directory(id) + "/" + String.format(Locale.ROOT, "%020d.wva", number); }
 
     public static final class ConflictException extends IOException {
