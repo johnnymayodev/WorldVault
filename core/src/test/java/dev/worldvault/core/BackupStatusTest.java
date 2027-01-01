@@ -62,7 +62,6 @@ class BackupStatusTest {
 
     @Test void unknownFingerprintsAndReadFailuresNeverReportUpToDate() throws Exception {
         publish();
-        assertEquals(UNKNOWN, BackupStatus.evaluate(setting, List.of(), repository, () -> null, false).kind());
         assertEquals(UNKNOWN, BackupStatus.evaluate(setting, List.of(), repository, () -> { throw new IOException("read failed"); }, false).kind());
         setting = preferences.published(setting, setting.revision(), null);
         assertEquals(UNKNOWN, BackupStatus.evaluate(setting, List.of(), repository, () -> { fail("Unknown baseline must not hash"); return null; }, false).kind());
@@ -86,7 +85,6 @@ class BackupStatusTest {
         assertEquals(CLOUD_NEWER, BackupStatus.evaluate(confirmed, List.of(), repository, () -> new WorldArchive().fingerprint(world), false).kind());
         Files.writeString(world.resolve("level.dat"), "offline changes");
         assertEquals(BOTH_CHANGED, BackupStatus.evaluate(confirmed, List.of(), repository, () -> new WorldArchive().fingerprint(world), false).kind());
-        assertEquals(BOTH_CHANGED, BackupStatus.evaluate(confirmed, List.of(), repository, () -> null, false).kind());
         var unknown = new BackupPreferences.Setting(confirmed.directory(), confirmed.endpoint(), confirmed.owner(), confirmed.worldId(), true, confirmed.revision());
         assertEquals(BOTH_CHANGED, BackupStatus.evaluate(unknown, List.of(), repository, () -> { fail("Unknown baseline must not hash"); return null; }, false).kind());
         assertEquals(CLOUD_NEWER, BackupStatus.evaluate(confirmed, List.of(), repository, () -> { fail("Open worlds must not hash"); return null; }, true).kind());

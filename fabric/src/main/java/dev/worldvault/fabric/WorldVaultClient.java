@@ -85,9 +85,7 @@ public final class WorldVaultClient implements ClientModInitializer {
 
     @Override public void onInitializeClient() {
         instance = this;
-        if (Files.exists(configuration())) {
-            try { endpoint = SmbEndpoint.load(configuration()); } catch (IOException ignored) { }
-        }
+        try { endpoint = SmbEndpoint.load(configuration()); } catch (IOException ignored) { }
         if (endpoint != null) {
             char[] saved = SavedPassword.load(savedPassword(), endpoint.identity());
             if (saved != null) use(endpoint, saved);
@@ -153,7 +151,7 @@ public final class WorldVaultClient implements ClientModInitializer {
                 String message = e.getMessage() == null ? "Operation failed. Local world data has been preserved." : e.getMessage();
                 client.execute(() -> {
                     transferScreen = null;
-                    client.setScreen(new MessageScreen(parent, "worldvault.error", Text.literal(message), null));
+                    client.setScreen(new MessageScreen(parent, "worldvault.error", Text.literal(message)));
                 });
             }
         });
@@ -193,7 +191,7 @@ public final class WorldVaultClient implements ClientModInitializer {
         task(parent, "worldvault.forgetting", () -> {
             synchronized (this) {
                 Files.deleteIfExists(configuration());
-                SavedPassword.delete(savedPassword());
+                Files.deleteIfExists(savedPassword());
                 if (password != null) Arrays.fill(password, '\0');
                 password = null;
                 opener = null;
@@ -456,7 +454,7 @@ public final class WorldVaultClient implements ClientModInitializer {
                         () -> runManagedSync(returned, world, SyncCoordinator.Action.USE_CLOUD), cancel));
                 case IN_USE -> {
                     finishManagedSync(world);
-                    client.setScreen(new MessageScreen(returned, "worldvault.in_use", Text.translatable("worldvault.sync_in_use", outcome.result().marker().name()), null));
+                    client.setScreen(new MessageScreen(returned, "worldvault.in_use", Text.translatable("worldvault.sync_in_use", outcome.result().marker().name())));
                 }
                 case OFFLINE, BUSY, MISSING_HISTORY, CLOUD_FAILED -> {
                     finishManagedSync(world);
@@ -465,7 +463,7 @@ public final class WorldVaultClient implements ClientModInitializer {
                         case BUSY -> Text.translatable("worldvault.sync_busy");
                         case CLOUD_FAILED -> Text.translatable("worldvault.sync_cloud_failed", outcome.result().detail());
                         default -> Text.translatable("worldvault.missing_history_hint");
-                    }, null));
+                    }));
                 }
             }
         });
@@ -538,12 +536,8 @@ public final class WorldVaultClient implements ClientModInitializer {
     }
 
     private BackupCoordinator coordinator(VaultStore store, SessionManager.Scanner scanner) throws IOException {
-        TransferProgress progress = (phase, bytes) -> {
-            TaskScreen screen = transferScreen;
-            if (screen != null) screen.progress(phase, bytes);
-        };
-        WorldArchive archive = new WorldArchive(progress);
-        RevisionRepository repository = new RevisionRepository(store, archive, progress);
+        WorldArchive archive = new WorldArchive(this::progress);
+        RevisionRepository repository = new RevisionRepository(store, archive, this::progress);
         SessionManager sessions = new SessionManager(cache(), endpoint.identity(), repository, archive, scanner);
         return new BackupCoordinator(preferences(), repository, sessions, endpoint.identity(), owner(), FabricLoader.getInstance().getGameDir().resolve("worldvault/replaced"));
     }
@@ -552,10 +546,11 @@ public final class WorldVaultClient implements ClientModInitializer {
         return endpoint != null && preferences != null && preferences.find(directory, endpoint.identity(), owner()).map(BackupPreferences.Setting::enabled).orElse(false);
     }
 
+    private void progress(String phase, long bytes) { TaskScreen screen = transferScreen; if (screen != null) screen.progress(phase, bytes); }
+
     private SyncCoordinator syncCoordinator(VaultStore store) throws IOException {
-        TransferProgress progress = (phase, bytes) -> { TaskScreen screen = transferScreen; if (screen != null) screen.progress(phase, bytes); };
-        WorldArchive archive = new WorldArchive(progress);
-        RevisionRepository repository = new RevisionRepository(store, archive, progress);
+        WorldArchive archive = new WorldArchive(this::progress);
+        RevisionRepository repository = new RevisionRepository(store, archive, this::progress);
         return new SyncCoordinator(preferences(), repository, new SessionManager(cache(), endpoint.identity(), repository, archive), archive,
                 endpoint.identity(), owner(), net.minecraft.SharedConstants.getGameVersion().getName(),
                 net.minecraft.SharedConstants.getGameVersion().getSaveVersion().getId(),
@@ -608,7 +603,7 @@ public final class WorldVaultClient implements ClientModInitializer {
         SaveState state = saving.get(server);
         if (state != null) {
             state.closed = true;
-            state.cleanFinish = state.guard.finish(state.world.getFileName().toString(), true);
+            state.cleanFinish = state.guard.finish(state.world.getFileName().toString());
         }
     }
 
@@ -781,7 +776,7 @@ public final class WorldVaultClient implements ClientModInitializer {
                 if (!(e instanceof WorldResumed)) regions.forget(source);
                 throw e;
             }
-            syncCoordinator(store).heartbeat(preferences().find(directory, endpoint.identity(), owner()).orElseThrow(), release);
+            sync.heartbeat(preferences().find(directory, endpoint.identity(), owner()).orElseThrow(), release);
             manualBackups.computeIfPresent(setting.worldId(), (id, status) -> status.kind() == BackupStatus.Kind.BACKUP_FAILED ? null : status);
         }
     }

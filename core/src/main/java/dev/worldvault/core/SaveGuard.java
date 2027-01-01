@@ -4,13 +4,12 @@ import java.io.IOException;
 import java.nio.file.*;
 import java.util.*;
 import java.util.concurrent.*;
-import java.util.concurrent.atomic.*;
 
 public final class SaveGuard {
     private static final System.Logger LOGGER = System.getLogger("WorldVault.SaveGuard");
     private final Path saves;
     private final Path markers;
-    private final Map<String, AtomicLong> failures = new ConcurrentHashMap<>();
+    private final Map<String, Long> failures = new ConcurrentHashMap<>();
     private final Map<String, Long> sessions = new ConcurrentHashMap<>();
     private final Set<String> dirty = ConcurrentHashMap.newKeySet();
     private final Object lock = new Object();
@@ -24,7 +23,7 @@ public final class SaveGuard {
         String directory = directory(path);
         if (directory == null) return;
         synchronized (lock) {
-            failures.computeIfAbsent(directory, ignored -> new AtomicLong()).incrementAndGet();
+            failures.merge(directory, 1L, Long::sum);
             dirty.add(directory);
             Path marker = markers.resolve(directory);
             try {
@@ -37,13 +36,13 @@ public final class SaveGuard {
     }
 
     public void begin(String directory) {
-        synchronized (lock) { sessions.put(directory, counter(directory)); }
+        synchronized (lock) { sessions.put(directory, failures.getOrDefault(directory, 0L)); }
     }
 
-    public boolean finish(String directory, boolean closedCleanly) {
+    public boolean finish(String directory) {
         synchronized (lock) {
             Long started = sessions.remove(directory);
-            boolean clean = closedCleanly && started != null && started == counter(directory);
+            boolean clean = started != null && started.equals(failures.getOrDefault(directory, 0L));
             if (clean) {
                 try {
                     Files.deleteIfExists(markers.resolve(directory));
@@ -64,16 +63,9 @@ public final class SaveGuard {
         }
     }
 
-    private long counter(String directory) {
-        AtomicLong count = failures.get(directory);
-        return count == null ? 0 : count.get();
-    }
-
     private String directory(Path path) {
         Path normalized = path.toAbsolutePath().normalize();
         if (!normalized.startsWith(saves)) return null;
-        Path relative = saves.relativize(normalized);
-        if (relative.getNameCount() == 0) return null;
-        return relative.getName(0).toString();
+        return saves.relativize(normalized).getName(0).toString();
     }
 }

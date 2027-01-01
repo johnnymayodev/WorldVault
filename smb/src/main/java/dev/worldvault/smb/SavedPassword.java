@@ -25,7 +25,6 @@ public final class SavedPassword {
 
     /** Returns the password saved for this connection identity, or null when there is none. */
     public static char[] load(Path file, String identity) {
-        if (!Files.exists(file)) return null;
         Properties p = new Properties();
         try (InputStream in = Files.newInputStream(file)) { p.load(in); }
         catch (IOException | IllegalArgumentException e) { return null; }
@@ -34,6 +33,4 @@ public final class SavedPassword {
         try { return new String(Base64.getDecoder().decode(encoded), StandardCharsets.UTF_8).toCharArray(); }
         catch (IllegalArgumentException e) { return null; }
     }
-
-    public static void delete(Path file) throws IOException { Files.deleteIfExists(file); }
 }

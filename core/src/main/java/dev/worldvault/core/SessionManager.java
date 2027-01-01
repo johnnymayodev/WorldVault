@@ -59,24 +59,6 @@ public final class SessionManager {
         return List.copyOf(records);
     }
 
-    public Active create(String name, String minecraftVersion, int dataVersion, UUID owner) throws IOException {
-        return create(name, minecraftVersion, dataVersion, owner, 1);
-    }
-
-    private Active create(String name, String minecraftVersion, int dataVersion, UUID owner, int format) throws IOException {
-        Revision revision = new Revision(UUID.randomUUID(), 1, name, minecraftVersion, dataVersion, owner);
-        VaultStore.Lease lease = repository.lock(revision.worldId());
-        SessionRecord record = new SessionRecord(UUID.randomUUID(), endpoint, revision, 0, SessionRecord.State.PREPARING, format);
-        try {
-            record.save(directory(record));
-            return new Active(record, lease);
-        } catch (IOException e) { lease.close(); throw e; }
-    }
-
-    public Active importWorld(Path source, String name, String minecraftVersion, int dataVersion, UUID owner) throws IOException {
-        return snapshot(source, create(name, minecraftVersion, dataVersion, owner, 2), () -> { });
-    }
-
     public Active backupWorld(Path source, Revision target) throws IOException { return backupWorld(source, target, () -> { }); }
 
     public Active backupWorld(Path source, Revision target, CaptureConfirmation captured) throws IOException {
@@ -86,7 +68,7 @@ public final class SessionManager {
             if (repository.latest(target.worldId()) != record.base()) throw new RevisionRepository.ConflictException();
             record.save(directory(record));
         } catch (IOException e) { lease.close(); throw e; }
-        return snapshot(source, new Active(record, lease), captured);
+        return snapshot(source, new Active(record, lease, true), captured);
     }
 
     /** Stages what the world contains and a copy of only the contents the NAS lacks, then releases the world. */
@@ -110,7 +92,8 @@ public final class SessionManager {
             // The world is already released, so waiting for the disk does not lengthen a pause.
             try (var files = Files.list(contents)) { for (Path file : files.toList()) flush(file); }
             flush(manifest);
-            active.savedAndClosed();
+            active.record = active.record.withState(SessionRecord.State.READY);
+            active.record.save(directory(active.record));
             return active;
         } catch (IOException e) { active.close(); throw e; }
     }
@@ -228,7 +211,6 @@ public final class SessionManager {
         private boolean recovered;
         public String fingerprint() { return fingerprint; }
 
-        private Active(SessionRecord record, VaultStore.Lease lease) { this(record, lease, true); }
         private Active(SessionRecord record, VaultStore.Lease lease, boolean ownsLease) {
             this.record = record;
             this.lease = lease;
@@ -236,40 +218,6 @@ public final class SessionManager {
         }
         public SessionRecord record() { return record; }
         public Path world() { return SessionManager.this.world(record); }
-        public void checkLock() throws IOException { ensureOpen(); lease.check(); }
-
-        public void discardEmptyCreation() throws IOException {
-            ensureOpen();
-            if (record.state() != SessionRecord.State.PREPARING || Files.exists(world().resolve("level.dat"))) {
-                throw new IOException("This session contains recoverable world data");
-            }
-            close();
-            WorldArchive.deleteTree(directory(record));
-        }
-
-        public void playing() throws IOException {
-            ensureOpen();
-            lease.check();
-            record = record.withState(SessionRecord.State.PLAYING);
-            record.save(directory(record));
-        }
-
-        public void savedAndClosed(String name, int dataVersion) throws IOException {
-            ensureOpen();
-            Revision previous = record.revision();
-            if (dataVersion != previous.dataVersion()) throw new IOException("Save data version changed unexpectedly");
-            Revision revision = new Revision(previous.worldId(), previous.number(), name, previous.minecraftVersion(), dataVersion, previous.owner());
-            record = new SessionRecord(record.id(), endpoint, revision, record.base(), record.state(), record.format());
-            savedAndClosed();
-        }
-
-        public void savedAndClosed() throws IOException {
-            ensureOpen();
-            if (manifest == null && !Files.isRegularFile(world().resolve("level.dat"))) throw new IOException("World has not been saved");
-            record = record.withState(SessionRecord.State.READY);
-            record.save(directory(record));
-        }
-
         public void publish() throws IOException { publish(() -> { }); }
 
         public void publish(PublicationConfirmation confirmation) throws IOException { publish(confirmation, LeaseHeartbeat.NONE); }
@@ -327,22 +275,6 @@ public final class SessionManager {
             Files.createDirectories(contents(record));
             try { archive.collect(manifest, missing, localCopies(), contents(record)); }
             catch (WorldArchive.GoneException e) { throw incomplete(record, e); }
-        }
-
-        public Active fork(String name) throws IOException {
-            ensureOpen();
-            if (record.state() == SessionRecord.State.PLAYING || record.state() == SessionRecord.State.PREPARING) {
-                throw new IOException("Reopen and save this world before copying it");
-            }
-            Active copy = create(name, record.revision().minecraftVersion(), record.revision().dataVersion(), record.revision().owner());
-            Path temporary = directory(copy.record).resolve("copy.wva");
-            try {
-                try (OutputStream out = Files.newOutputStream(temporary)) { archive.capture(world(), copy.record.revision(), out); }
-                try (InputStream in = Files.newInputStream(temporary)) { archive.extract(in, copy.world()); }
-                Files.delete(temporary);
-                copy.savedAndClosed();
-                return copy;
-            } catch (IOException e) { copy.close(); throw e; }
         }
 
         private void ensureOpen() throws IOException { if (closed) throw new IOException("Session is closed"); }

@@ -19,7 +19,6 @@
   "worldvault.connecting": "Testing SMB Connection",
   "worldvault.listing": "Loading Worlds",
   "worldvault.transfer_hint": "Keep Minecraft open until this transfer finishes.",
-  "worldvault.retry": "Retry Upload",
   "worldvault.previous": "Previous",
   "worldvault.next": "Next",
   "worldvault.error": "WorldVault",

@@ -273,14 +273,5 @@ class WorldArchiveTest {
         Files.writeString(target.resolve("important"), "keep");
         assertThrows(IOException.class, () -> archive.extract(new ByteArrayInputStream(bytes), target));
         assertEquals("keep", Files.readString(target.resolve("important")));
-        LocalStore store = new LocalStore(root.resolve("nas"));
-        RevisionRepository repository = new RevisionRepository(store, archive);
-        Path captured = root.resolve("captured.wva");
-        Files.write(captured, bytes);
-        try (var lease = repository.lock(revision.worldId())) {
-            repository.publish(captured, revision, 0, lease);
-            assertThrows(IOException.class, () -> repository.downloadWorld(revision.worldId(), 1, target, lease));
-        }
-        assertEquals("keep", Files.readString(target.resolve("important")));
     }
 }

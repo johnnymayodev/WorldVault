@@ -21,7 +21,7 @@ class SavedPasswordTest {
         SavedPassword.save(file, "endpoint-a", "old".toCharArray());
         SavedPassword.save(file, "endpoint-a", "new".toCharArray());
         assertArrayEquals("new".toCharArray(), SavedPassword.load(file, "endpoint-a"));
-        SavedPassword.delete(file);
+        Files.delete(file);
         assertNull(SavedPassword.load(file, "endpoint-a"));
     }
 }

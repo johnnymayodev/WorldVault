@@ -40,13 +40,6 @@ public final class SyncCoordinator {
     private final Predicate<String> guarded;
     private final BiConsumer<Path, List<WorldManifest.Entry>> downloaded;
 
-    public SyncCoordinator(BackupPreferences preferences, RevisionRepository repository, SessionManager sessions, WorldArchive archive,
-                           String endpoint, UUID owner, String version, int dataVersion, DeviceIdentity device, Clock clock,
-                           Path cache, Path replaced, LocalCheck localCheck) {
-        this(preferences, repository, sessions, archive, endpoint, owner, version, dataVersion, device, clock, cache, replaced,
-                localCheck, directory -> false, (world, files) -> { });
-    }
-
     /** {@code downloaded} is told what each installed cloud copy contains, while its world is still closed. */
     public SyncCoordinator(BackupPreferences preferences, RevisionRepository repository, SessionManager sessions, WorldArchive archive,
                            String endpoint, UUID owner, String version, int dataVersion, DeviceIdentity device, Clock clock,
@@ -54,13 +47,6 @@ public final class SyncCoordinator {
                            BiConsumer<Path, List<WorldManifest.Entry>> downloaded) {
         this(preferences, repository, sessions, archive, endpoint, owner, version, dataVersion, device, clock, cache, replaced,
                 localCheck, (source, target) -> Files.move(source, target), guarded, downloaded);
-    }
-
-    SyncCoordinator(BackupPreferences preferences, RevisionRepository repository, SessionManager sessions, WorldArchive archive,
-                    String endpoint, UUID owner, String version, int dataVersion, DeviceIdentity device, Clock clock,
-                    Path cache, Path replaced, LocalCheck localCheck, Move move) {
-        this(preferences, repository, sessions, archive, endpoint, owner, version, dataVersion, device, clock, cache, replaced,
-                localCheck, move, directory -> false, (world, files) -> { });
     }
 
     SyncCoordinator(BackupPreferences preferences, RevisionRepository repository, SessionManager sessions, WorldArchive archive,
@@ -191,13 +177,9 @@ public final class SyncCoordinator {
 
     private static List<WorldArchive.LocalCopy> filesIn(Path world) { return List.of(file -> world.resolve(file.path())); }
 
-    private Path staging() throws IOException { return createStaging(cache, UUID.randomUUID()); }
-
-    static Path createStaging(Path cache, UUID id) throws IOException {
+    private Path staging() throws IOException {
         Files.createDirectories(cache);
-        Path staging = cache.resolve("download-" + id);
-        Files.createDirectory(staging);
-        return staging;
+        return Files.createDirectory(cache.resolve("download-" + UUID.randomUUID()));
     }
 
     private void downloadSwap(BackupPreferences.Setting setting, Path world, long latest, VaultStore.Lease lease,
@@ -229,7 +211,7 @@ public final class SyncCoordinator {
                     move.move(sessions.directory(conflict), replaced.resolve("conflict-" + conflict.id()));
                     preserved.add(conflict);
                 }
-                preferences.downloaded(setting, latest, extracted.fingerprint());
+                preferences.published(setting, latest, extracted.fingerprint());
             } catch (IOException e) {
                 Collections.reverse(preserved);
                 for (var conflict : preserved) {

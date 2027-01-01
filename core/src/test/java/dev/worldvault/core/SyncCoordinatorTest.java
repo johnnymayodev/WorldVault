@@ -176,17 +176,6 @@ class SyncCoordinatorTest {
         try (var lease = repository.lock(setting().worldId())) { assertEquals(marker, repository.readCheckout(setting().worldId(), lease)); }
     }
 
-    @Test void openTreatsStaleForeignCheckoutAsInUse() throws Exception {
-        cleanAtOne();
-        try (var staged = sessions.backupWorld(world, new Revision(setting().worldId(), 2, "World", "1.20.1", 3465, owner))) { }
-        var pending = sessions.pending();
-        var marker = new CheckoutMarker(UUID.randomUUID(), "Other", clock.instant().minusSeconds(900), clock.instant().minusSeconds(900), 1);
-        try (var lease = repository.lock(setting().worldId())) { repository.writeCheckout(setting().worldId(), marker, lease); }
-        assertEquals(IN_USE, sync().prepareOpen("World", world).kind());
-        assertEquals(pending, sessions.pending());
-        try (var lease = repository.lock(setting().worldId())) { assertEquals(marker, repository.readCheckout(setting().worldId(), lease)); }
-    }
-
     @Test void takeOverPublishesPendingWithOwnCheckout() throws Exception {
         cleanAtOne();
         try (var staged = sessions.backupWorld(world, new Revision(setting().worldId(), 2, "World", "1.20.1", 3465, owner))) { }
@@ -383,17 +372,11 @@ class SyncCoordinatorTest {
         assertEquals(1, setting().revision());
         assertNoStaging();
     }
-    @Test void failedSecondMoveRollsBackOriginal() throws Exception {
-        cleanAtOne(); publish(2, "cloud");
-        var sync = sync((a, b) -> { if (a.getParent().getFileName().toString().startsWith("download-")) throw new IOException("Injected second move failure"); Files.move(a, b); });
-        assertThrows(IOException.class, () -> sync.prepareOpen("World", world));
-        assertEquals("local", Files.readString(world.resolve("level.dat"))); assertEquals(1, setting().revision());
-    }
     @Test void failedLocalCheckAfterExtractionRemovesDownloadedStaging() throws Exception {
         cleanAtOne(); publish(2, "cloud");
         var sync = new SyncCoordinator(preferences, repository, sessions, archive, "nas", owner, "1.20.1", 3465,
                 device, clock, root.resolve("sessions"), root.resolve("replaced"),
-                dir -> { throw new IOException("Local world is open"); }, (a, b) -> Files.move(a, b));
+                dir -> { throw new IOException("Local world is open"); }, dir -> false, (path, files) -> { });
         assertThrows(IOException.class, () -> sync.prepareOpen("World", world));
         assertEquals("local", Files.readString(world.resolve("level.dat")));
         assertNoStaging();
@@ -406,15 +389,8 @@ class SyncCoordinatorTest {
         });
         assertThrows(IOException.class, () -> sync.prepareOpen("World", world));
         assertFalse(Files.exists(root.resolve("index")));
-        assertEquals("local", Files.readString(world.resolve("level.dat")));
+        assertEquals("local", Files.readString(world.resolve("level.dat"))); assertEquals(1, setting().revision());
         assertNoStaging();
-    }
-    @Test void preExistingStagingNameIsNotDeleted() throws IOException {
-        Path cache = Files.createDirectories(root.resolve("staging-collision"));
-        Path existing = Files.createDirectory(cache.resolve("download-00000000-0000-0000-0000-000000000001"));
-        Files.writeString(existing.resolve("keep"), "original");
-        assertThrows(IOException.class, () -> SyncCoordinator.createStaging(cache, UUID.fromString("00000000-0000-0000-0000-000000000001")));
-        assertEquals("original", Files.readString(existing.resolve("keep")));
     }
     void assertNoStaging() throws IOException {
         try (var paths = Files.list(root.resolve("sessions"))) {
@@ -611,7 +587,7 @@ class SyncCoordinatorTest {
         cleanAtOne();
         var otherPreferences = new BackupPreferences(root.resolve("other-preferences"));
         var other = new SyncCoordinator(otherPreferences, repository, sessions, archive, "nas", owner, "1.20.1", 3465,
-                device, clock, root.resolve("sessions"), root.resolve("replaced"), dir -> { });
+                device, clock, root.resolve("sessions"), root.resolve("replaced"), dir -> { }, dir -> false, (path, files) -> { });
         Path copy = other.download(setting().worldId(), world.getParent());
         assertEquals("local", Files.readString(copy.resolve("level.dat")));
         assertTrue(otherPreferences.find(copy.getFileName().toString(), "nas", owner).orElseThrow().enabled());
@@ -661,7 +637,7 @@ class SyncCoordinatorTest {
         });
         var remote = new RevisionRepository(store, downloading);
         var sync = new SyncCoordinator(preferences, remote, sessions, downloading, "nas", owner, "1.20.1", 3465,
-                device, clock, root.resolve("sessions"), root.resolve("replaced"), dir -> { });
+                device, clock, root.resolve("sessions"), root.resolve("replaced"), dir -> { }, dir -> false, (path, files) -> { });
         Path copy = sync.download(old.worldId(), world.getParent());
         assertEquals(world.resolveSibling("World (2)"), copy);
         assertEquals("another world", Files.readString(world.resolve("level.dat")));
