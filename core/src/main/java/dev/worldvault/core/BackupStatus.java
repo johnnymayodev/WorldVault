@@ -29,15 +29,12 @@ public final class BackupStatus {
             if (latest > setting.revision()) {
                 if (open) return new Result(Kind.CLOUD_NEWER);
                 if (setting.fingerprint() == null) return new Result(Kind.BOTH_CHANGED);
-                String local = fingerprint.read();
-                return new Result(local != null && local.equals(setting.fingerprint()) ? Kind.CLOUD_NEWER : Kind.BOTH_CHANGED);
+                return new Result(fingerprint.read().equals(setting.fingerprint()) ? Kind.CLOUD_NEWER : Kind.BOTH_CHANGED);
             }
             if (latest == 0) return new Result(Kind.NO_BACKUP);
             if (open) return new Result(Kind.WORLD_OPEN);
             if (setting.fingerprint() == null) return new Result(Kind.UNKNOWN);
-            String local = fingerprint.read();
-            if (local == null) return new Result(Kind.UNKNOWN);
-            return new Result(local.equals(setting.fingerprint()) ? Kind.UP_TO_DATE : Kind.OUTDATED);
+            return new Result(fingerprint.read().equals(setting.fingerprint()) ? Kind.UP_TO_DATE : Kind.OUTDATED);
         } catch (IOException e) { return new Result(Kind.UNKNOWN, e.getMessage() == null ? "" : e.getMessage()); }
     }
 }

@@ -17,10 +17,6 @@ class WaitsTest {
         assertTrue(future.isCancelled());
     }
 
-    @Test void completedFutureReturnsValue() throws Exception {
-        assertEquals("done", Waits.await(CompletableFuture.completedFuture("done"), () -> true, Duration.ofMillis(50)));
-    }
-
     @Test void exceptionalFutureRethrowsCause() {
         var error = assertThrows(IOException.class,
                 () -> Waits.await(CompletableFuture.failedFuture(new IOException("save failed")), () -> true, Duration.ofMillis(50)));

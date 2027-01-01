@@ -26,7 +26,6 @@ public final class WorldArchive {
 
     private WorldArchive(long maxBytes, int maxEntries, TransferProgress progress) {
         this.progress = Objects.requireNonNull(progress);
-        if (maxBytes < 1 || maxEntries < 1) throw new IllegalArgumentException("Invalid archive limits");
         this.maxBytes = maxBytes;
         this.maxEntries = maxEntries;
     }

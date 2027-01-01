@@ -54,7 +54,7 @@ public final class SetupScreen extends VaultScreen {
             fields.get(5).setText("");
             WorldVaultClient.instance().connect(this, endpoint, password,
                     afterConnect == null ? () -> client.setScreen(parent) : afterConnect);
-        } catch (IllegalArgumentException e) { client.setScreen(new MessageScreen(this, "worldvault.error", Text.literal(e.getMessage()), null)); }
+        } catch (IllegalArgumentException e) { client.setScreen(new MessageScreen(this, "worldvault.error", Text.literal(e.getMessage()))); }
     }
 
     @Override public void render(DrawContext context, int mouseX, int mouseY, float delta) {

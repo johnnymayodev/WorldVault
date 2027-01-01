@@ -70,18 +70,10 @@ public final class BackupPreferences {
         return replace(current.worldId(), new Setting(directory, endpoint, owner, current.worldId(), enabled, current.revision(), current.fingerprint()));
     }
 
-    public synchronized Setting published(Setting setting, long revision) throws IOException {
-        return published(setting, revision, null);
-    }
-
     public synchronized Setting published(Setting setting, long revision, String fingerprint) throws IOException {
         Setting current = settings.get(setting.worldId());
         if (current == null || revision < current.revision()) throw new IOException("Backup preference changed");
         return replace(current.worldId(), new Setting(current.directory(), current.endpoint(), current.owner(), current.worldId(), current.enabled(), revision, fingerprint));
-    }
-
-    public synchronized Setting downloaded(Setting setting, long revision, String fingerprint) throws IOException {
-        return published(setting, revision, fingerprint);
     }
 
     public synchronized Setting restart(Setting setting) throws IOException {

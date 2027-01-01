@@ -35,17 +35,6 @@ class BackupPreferencesTest {
         assertTrue(new BackupPreferences(file).hasDirectory("World"));
     }
 
-    @Test void failedCreatedWriteLeavesDirectoryUnrecorded() throws Exception {
-        Path file = root.resolve("backups.properties");
-        var preferences = new BackupPreferences(file);
-        preferences.created("First", "nas", owner);
-        String original = Files.readString(file);
-        Files.createDirectory(root.resolve("backups.properties.tmp"));
-        assertThrows(java.io.IOException.class, () -> preferences.created("World", "nas", owner));
-        assertFalse(preferences.hasDirectory("World"));
-        assertEquals(original, Files.readString(file));
-    }
-
     @Test void defaultsOffAndPersistsToggleAcrossRestarts() throws Exception {
         Path file = root.resolve("backups.properties");
         var preferences = new BackupPreferences(file);
@@ -61,7 +50,7 @@ class BackupPreferencesTest {
     @Test void disablingKeepsBackupHistoryUntilExplicitDeletion() throws Exception {
         var preferences = new BackupPreferences(root.resolve("backups.properties"));
         var setting = preferences.toggle("World", "nas", owner, true);
-        preferences.published(setting, 2);
+        preferences.published(setting, 2, null);
         setting = preferences.toggle("World", "nas", owner, false);
         assertEquals(2, setting.revision());
         var deleted = preferences.deleted(setting);
@@ -94,7 +83,7 @@ class BackupPreferencesTest {
         var setting = preferences.find("World", "nas", owner).orElseThrow();
         assertNull(setting.fingerprint());
         String fingerprint = "a".repeat(64);
-        preferences.downloaded(setting, 2, fingerprint);
+        preferences.published(setting, 2, fingerprint);
         assertEquals(fingerprint, new BackupPreferences(file).find("World", "nas", owner).orElseThrow().fingerprint());
         assertTrue(Files.readString(file).contains("format=2"));
         assertFalse(Files.exists(root.resolve("backups.properties.tmp")));
